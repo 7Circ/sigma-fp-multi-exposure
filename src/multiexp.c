@@ -1,0 +1,1603 @@
+/*
+ * Multi Exposure, v0.8.0: one fpSup jump row + a multi-page submenu, and one
+ * combined FSB4 file with the resident capture/merge hook and its UI pack.
+ *
+ * The fpSup page gets one "Multi Exposure" SL_ROW_JUMP row.  Its open()
+ * installs/fills the custom FT_MEXP page (built by build_mexp_ui.py) and asks
+ * the loader to open it.  FT_MEXP has two pages:
+ *
+ *   1  Multi Exposure Off/On, Merge, Select, Blend, Status
+ *      (Idle/Armed/Captured/Ready/Developing/Merged)
+ *   2  Reset
+ *
+ * Select must stay in physical slot 3: it is the camera-verified popup-free
+ * row (MX_A3 binding, stock right-aligned value field, three-dots offscreen).
+ * Page 2 slot 1 is Reset (key 42); slots 2-5 are hidden.
+ *
+ * The C UI/config body is the FSB4 entry (Thumb).  The resident ARM hook is
+ * appended in the same file: its install entry sits at combined offset 0x4000
+ * and is called by sup_entry before any MHF2 lookup.  The install patches the
+ * three stock sites to the resident hook body in this same loaded block, so
+ * there is no second .BIN and no cave_alloc/copy.
+ *
+ * The FT4S page pack (build_mexp_ui.py) follows the hook in the same file.
+ * build.py compiles this file twice: the pack's offset and size come from the
+ * generated out/mexp_build.h, and the loader's cached block is the pack's
+ * backing store, so the end user needs a single .BIN.  A split build (--no-
+ * embed, or a pack that fails to install) still falls back to \fpSup\UI\... .
+ *
+ * The Select row (value: "None" or "N selected") opens FT_MEPS, a dedicated
+ * popup-free page listing the last five captures.  OK toggles one frame in the
+ * merge set and stays on the picker; MENU returns.  The selection is the only
+ * merge count; there is no separate frame-target row.  The sup writes the selected
+ * FP numbers and their count to the MHF2 slot; the resident hook jumps between
+ * them and blends them in selection order.
+ *
+ * This is the same pattern SupManager uses: fpsup_ui.c, a private page pack,
+ * and variables named MX_ so nothing collides with FPSUP.BIN.
+ *
+ * All state lives in the sup's BSS after the file.  Strings are written as
+ * words into that BSS or come from the page pack; the v4 C loader loads .text
+ * only and rejects .rodata/.data.  Firmware Ver.5.02 only; no flash writes.
+ */
+#include "sloader4.h"
+#include "fpsup_ui.c"
+
+/* build.py writes this into out/ after it knows the hook's file length.  The
+ * split build (--no-embed) writes zeros; compiling without the header is the
+ * same as a zero-size pack. */
+#if defined(__has_include)
+#  if __has_include("mexp_build.h")
+#    include "mexp_build.h"
+#  endif
+#endif
+#ifndef ME_UI_PACK_OFF
+#  define ME_UI_PACK_OFF 0u
+#  define ME_UI_PACK_SIZE 0u
+#endif
+_Static_assert(ME_UI_PACK_OFF % 4u == 0u, "pack must be word-aligned");
+
+typedef void *(*get_obj_fn)(void);
+typedef void (*set_int_fn)(void *obj, int value, int apply);
+
+#define FW_GET_OBJ      ((get_obj_fn)(uintptr_t)0xC0057AE8u)
+#define FW_SET_HDR      ((set_int_fn)(uintptr_t)0xC0059260u)
+#define FW_SET_BKT_SUP  ((set_int_fn)(uintptr_t)0xC00595F0u)
+#define FW_SET_FILL     ((set_int_fn)(uintptr_t)0xC005CF70u)
+
+#define ME_MAGIC  0x4D455035u   /* "MEP5": v0.7 two-page struct layout */
+#define ME_ROWS   6u
+#define ME_SLOTS  6u
+#define ME_PAGES  2u
+#define ME_MAX_SEL 4
+#define ME_MSG_WORDS 47u        /* 0xBC bytes */
+
+/* FT_MEXP's page-tab row (ROW_ITEM).  Entry focus must land here, not on the
+ * stock tab bar (55): there the firmware's pager swallows Left/Right and shows
+ * an empty physical page; from this row the sup receives them and repages. */
+#define ME_FOCUS_ROW 3451u
+
+/* The MHF2 resident hook owns the slot inside the same combined FSB4 block:
+ * slot = hook_body + 0xDA0.  The UI writes the request (magic/blend/state and
+ * the selected FP set); the hook resolves the playback entry and writes
+ * capture/merge counts, the ring of recent FP numbers, the jump state and
+ * results.  This table is duplicated in src/mexp_hook_sup.S, spec §1. */
+#define ME_SLOT_OFF    0xDA0u
+#define ME_SLOT_BYTES  0x180u
+#define ME_SLOT_WORDS  0x60u
+/* The combined builder pads the C body to this file offset and puts the ARM
+ * hook install entry there; sup_entry calls it through this fixed offset. */
+#define ME_HOOK_INSTALL_OFF 0x4000u
+#define ME_SLOT_MAGIC  0x3246484Du   /* "MHF2" */
+#define ME_HOOK_ID     0x3246484Du   /* "MHF2" */
+#define ME_SLOT_CAPTURE 0x04u
+#define ME_SLOT_MERGE   0x08u
+#define ME_SLOT_STATE   0x0Cu
+#define ME_SLOT_FRAMES  0x10u
+#define ME_SLOT_BLEND   0x14u
+#define ME_SLOT_ACC     0x18u
+#define ME_SLOT_SRC     0x1Cu
+#define ME_SLOT_OUT     0x20u
+#define ME_SLOT_OUTSIZE 0x24u
+#define ME_SLOT_ENCS    0x28u
+#define ME_SLOT_HANDLE  0x2Cu
+#define ME_SLOT_MARK    0x30u
+#define ME_SLOT_FILENO  0x34u
+#define ME_SLOT_LASTDEST 0x38u
+#define ME_SLOT_RING_COUNT 0x3Cu
+#define ME_SLOT_RING_HEAD  0x40u
+#define ME_SLOT_RING       0x44u
+#define ME_SLOT_SEL_SEQ    0x64u
+#define ME_SLOT_SEL_NUM    0x68u
+#define ME_SLOT_SEL_VALID  0x6Cu
+#define ME_SLOT_SEL_COUNT  0x70u
+#define ME_SLOT_SEL_FP     0x74u
+#define ME_SLOT_PB_PTR     0x88u
+#define ME_SLOT_CUR_FP     0x8Cu
+#define ME_SLOT_CUR_IDX    0x90u
+#define ME_SLOT_NEXT_IDX   0x94u
+#define ME_SLOT_JUMPING    0x98u
+#define ME_SLOT_TARGET_FP  0x9Cu
+#define ME_SLOT_RETRIES    0xA0u
+#define ME_SLOT_LAST_FP    0xA4u
+#define ME_SLOT_ENTRY_DONE 0xA8u
+#define ME_SLOT_CONSUMED   0xACu
+#define ME_SLOT_MSG        0xBCu
+
+/* Hook state values shared with the resident hook. */
+#define ME_HOOK_IDLE    0
+#define ME_HOOK_ARMED   1
+#define ME_HOOK_MERGING 2
+#define ME_HOOK_DONE    3
+#define ME_HOOK_ERROR   4
+#define ME_HOOK_WAIT    5   /* armed: ignore the playback-entry transform */
+
+enum {
+    ST_IDLE = 0, ST_ARMED, ST_CAPTURED, ST_READY, ST_DEVELOPING, ST_DONE,
+    ST_ERROR, ST_MERGING,
+};
+
+enum {
+    R_TOGGLE = 0, R_LIST, R_RESET, R_STATUS, R_MERGE, R_SELECT, R_BLEND,
+};
+
+/* build_mexp_ui.py TEXTS order; it starts with home4_page.HOME_TEXTS. */
+enum {
+    T_BLANK = 0, T_FOOTER1, T_FOOTER2, T_PAGE_HINT, T_LOADER, T_OFF, T_ON, T_GO,
+    T_MULTI = 8, T_FORMAT, T_BLEND, T_RESET, T_STATUS,
+    T_JPEG, T_DNG, T_ADD, T_AVERAGE, T_BRIGHTEST,
+    T_IDLE, T_ARMED, T_CAPTURED, T_READY, T_DEVELOPING, T_DONE, T_ERROR,
+    T_VER, T_PAGE1, T_PAGE2, T_PAGE, T_MERGE, T_SELECT, T_SELPAGE, T_PICK,
+    T_NOFRAMES,
+    T_DARKEST,      /* 34 "Darkest" */
+    T_BLENDPAGE,    /* 35 "FT_MEBL" */
+    T_BLENDPICK,    /* 36 "Pick blend" */
+};
+
+/* build_fp4.home_vars order, renamed MX_. */
+#define V_KEY       0u
+#define V_OK        1u
+#define V_PAGE      2u
+#define V_VERSION   3u
+#define V_FOCUS     4u
+#define V_TITLE     5u
+#define V_ROW0      6u
+#define V_HEAD      7u
+#define V_GROUP(g)  (8u + (g) * ME_SLOTS)
+#define V_N(k)      (V_GROUP(0) + (k))
+#define V_A(k)      (V_GROUP(1) + (k))
+#define V_I(k, j)   (V_GROUP(2 + (j)) + (k))
+#define V_VISIBLE(k) (V_GROUP(5) + (k))
+#define V_LOCK(k)   (V_GROUP(6) + (k))
+#define V_DEFAULT(k) (V_GROUP(7) + (k))
+#define V_CHOICE(k) (V_GROUP(8) + (k))
+#define V_MAX(k)    (V_GROUP(9) + (k))
+#define V_POPH(k)   (V_GROUP(10) + (k))
+#define V_JUMP(k)   (V_GROUP(11) + (k))
+#define V_TOG(k)    (V_GROUP(12) + (k))
+#define V_TOFF(k)   (V_GROUP(13) + (k))
+#define V_TON(k)    (V_GROUP(14) + (k))
+#define V_TABS      98u
+#define V_TAB(p, k) (V_TABS + (p) * 7u + ((k) - 1u))
+
+/* Variables appended after home_vars(): the dedicated FT_MEPS picker page.
+ * The order matches build_mexp_ui.sel_vars() exactly. */
+#define V_SEL       126u
+#define S_KEY       (V_SEL + 0u)
+#define S_OK        (V_SEL + 1u)
+#define S_FOCUS     (V_SEL + 2u)
+#define S_VER       (V_SEL + 3u)
+#define S_VISIBLE(k) (V_SEL + 4u + (k) - 1u)
+#define S_N(k)      (V_SEL + 9u + (k) - 1u)
+#define S_A(k)      (V_SEL + 14u + (k) - 1u)
+
+/* Variables appended after sel_vars(): the dedicated FT_MEBL blend page.  The
+ * order is fixed here and the pack builder matches it exactly. */
+#define V_BLEND_PAGE 145u
+#define B_KEY   (V_BLEND_PAGE + 0u)  /* 145 */
+#define B_OK    (V_BLEND_PAGE + 1u)  /* 146 */
+#define B_FOCUS (V_BLEND_PAGE + 2u)  /* 147 */
+#define B_VER   (V_BLEND_PAGE + 3u)  /* 148 */
+#define B_N(k)  (V_BLEND_PAGE + 4u + (k) - 1u)  /* 149..152 */
+#define B_A(k)  (V_BLEND_PAGE + 8u + (k) - 1u)  /* 153..156 */
+
+struct mrow {
+    uint32_t name;        /* text index */
+    uint32_t kind;
+    uint32_t n;
+    uint32_t min;         /* value at choice 0 */
+    int *value;
+    uint32_t choice[4];
+};
+
+struct me_state {
+    uint32_t magic;
+    const struct sl_svc *svc;
+    const void *ui;
+    int page;
+    int enabled;
+    int format;
+    int blend;
+    int captured;
+    int status;
+    int hook_present;
+    uint32_t hook_ptr;
+    int merge_count;
+    int merge_state;
+    int merge_error;
+
+    int sel_count;           /* number of selected frames, 0..5 */
+    uint32_t sel_fp[ME_MAX_SEL];  /* selected FP numbers, selection order */
+    int sel_seq[ME_MAX_SEL];      /* their 1-based capture sequences */
+    uint32_t cap_fp[8];      /* ring numbers for the current seq window */
+    int cap_base;            /* sequence number of cap_fp[0] */
+    int cap_n;               /* 0..8 */
+    int merge_total;         /* N at Merge, for "Developing k/N" */
+
+    int selected_seq;        /* 1-based capture sequence; 0 = none */
+    int selected_num;        /* selected FP number, 0 if unknown */
+    uint32_t place[6];       /* 100000..1, filled in init_state */
+    char ring_name[5][12];   /* "FPnnnnnn" or "Capture N" */
+    char sel_text[12];       /* "*" */
+    char sel_name[12];       /* the Select row's value */
+    char sel_footer[32];     /* "OK toggle, MENU back" */
+
+    char title[16];
+    char status_text[32];
+    char guide_text[32];
+    char uipath[64];
+
+    struct sl_row jump;
+    struct mrow rows[ME_ROWS];
+};
+
+#define ME_ALIGNED4(field) \
+    _Static_assert((__builtin_offsetof(struct me_state, field) & 3u) == 0, \
+                   #field " must be 4-byte aligned")
+
+ME_ALIGNED4(sel_fp);
+ME_ALIGNED4(cap_fp);
+ME_ALIGNED4(title);
+ME_ALIGNED4(status_text);
+ME_ALIGNED4(guide_text);
+ME_ALIGNED4(uipath);
+_Static_assert(sizeof(struct me_state) <= 0x2000,
+               "me_state no longer fits the build's 0x2000 BSS");
+_Static_assert(sizeof(struct me_state) % 4 == 0,
+               "me_state must stay word-sized");
+
+/* UI callbacks find the state through a word in .text, as SupManager does. */
+__asm__(
+    ".text\n"
+    ".balign 4\n"
+    "mexp_ctx:\n"
+    "    .word   0\n");
+extern const uint32_t mexp_ctx;
+
+static struct me_state *ctx(void)
+{
+    return (struct me_state *)(uintptr_t)mexp_ctx;
+}
+
+static struct me_state *state_of(void *block)
+{
+    const struct sl4_header *h = (const struct sl4_header *)block;
+    return (struct me_state *)((uintptr_t)block + ((h->file_len + 7u) & ~7u));
+}
+
+static void put_word(char *dst, int index, uint32_t word)
+{
+    ((uint32_t *)dst)[index] = word;
+}
+
+static const char *txt(struct me_state *st, uint32_t i)
+{
+    return st->ui ? fpui_text(st->ui, i) : 0;
+}
+
+static void post_i(struct me_state *st, uint32_t i, uint32_t v)
+{
+    if (st->ui)
+        fpui_set(st->ui, i, v);
+}
+
+static void post_s(struct me_state *st, uint32_t i, const char *s)
+{
+    if (st->ui)
+        fpui_set_text(st->ui, i, s);
+}
+
+/* The combined FSB4 file puts the ARM hook install entry at file offset
+ * 0x4000.  Call it before any MHF2 lookup: it patches the three stock sites,
+ * zeroes the resident slot, publishes MHF2 and returns the hook-body pointer.
+ * The UI-only test build skips the call and uses the fake provider instead. */
+typedef uint32_t (*me_hook_install_fn)(void *block, const struct sl_svc *svc);
+
+static uint32_t mexp_install_hook(void *block, const struct sl_svc *svc)
+{
+#ifdef MEXP_UI_ONLY
+    (void)block;
+    return svc->find ? (uint32_t)(uintptr_t)svc->find(svc, ME_HOOK_ID) : 0;
+#else
+    me_hook_install_fn fn =
+        (me_hook_install_fn)(uintptr_t)((uintptr_t)block + ME_HOOK_INSTALL_OFF);
+    uint32_t body = fn(block, svc);
+
+    if (body)
+        return body;
+    return svc->find ? (uint32_t)(uintptr_t)svc->find(svc, ME_HOOK_ID) : 0;
+#endif
+}
+
+static void hook_check(struct me_state *st)
+{
+    if (!st->hook_present && st->svc && st->svc->find) {
+        st->hook_ptr = (uint32_t)(uintptr_t)st->svc->find(st->svc, ME_HOOK_ID);
+        st->hook_present = st->hook_ptr != 0;
+    }
+}
+
+static volatile uint32_t *hook_slot(struct me_state *st)
+{
+    hook_check(st);
+    return st->hook_ptr
+               ? (volatile uint32_t *)(uintptr_t)(st->hook_ptr + ME_SLOT_OFF)
+               : 0;
+}
+
+static volatile uint32_t *slot_ok(struct me_state *st)
+{
+    volatile uint32_t *p = hook_slot(st);
+    return (p && p[0] == ME_SLOT_MAGIC) ? p : 0;
+}
+
+#define SLOTW(off) ((off) / 4u)
+
+static int slot_valid(struct me_state *st)
+{
+    return slot_ok(st) != 0;
+}
+
+static int slot_capture(struct me_state *st)
+{
+    volatile uint32_t *p = slot_ok(st);
+    return p ? (int)p[SLOTW(ME_SLOT_CAPTURE)] : 0;
+}
+
+static int slot_state(struct me_state *st)
+{
+    volatile uint32_t *p = slot_ok(st);
+    return p ? (int)p[SLOTW(ME_SLOT_STATE)] : 0;
+}
+
+static int slot_merge_count(struct me_state *st)
+{
+    volatile uint32_t *p = slot_ok(st);
+    return p ? (int)p[SLOTW(ME_SLOT_MERGE)] : 0;
+}
+
+static int slot_ring_count(struct me_state *st)
+{
+    volatile uint32_t *p = slot_ok(st);
+    int n = p ? (int)p[SLOTW(ME_SLOT_RING_COUNT)] : 0;
+
+    if (n < 0)
+        n = 0;
+    if (n > 8)
+        n = 8;
+    return n;
+}
+
+/* FP number the count hook stored for capture sequence `seq` (1-based).  The
+ * ring holds the last eight captures at (seq - 1) & 7; a slot the hook has not
+ * filled yet reads 0. */
+static uint32_t slot_ring_num(struct me_state *st, int seq)
+{
+    volatile uint32_t *p = slot_ok(st);
+
+    if (!p || seq < 1)
+        return 0;
+    return p[SLOTW(ME_SLOT_RING) + (((uint32_t)(seq - 1)) & 7u)];
+}
+
+static void refresh(struct me_state *st);
+static void status_from_capture(struct me_state *st);
+
+/* --- capture window from the count hook's ring ------------------------ */
+/* The count hook records each save's FP number in S_RING[8] at
+ * (seq - 1) & 7 and reports S_RING_COUNT.  That ring is the reliable source;
+ * the UI-side directory scan only ever saw an early slice of the card.  A ring
+ * entry the hook has not filled yet stays 0: cap_num returns 0, the picker
+ * says "Capture N" and Merge treats the frame as having no number. */
+static void cap_refresh(struct me_state *st)
+{
+    int captured = st->captured;
+    int rc, k, i;
+
+    if (captured < 0)
+        captured = 0;
+    rc = slot_ring_count(st);
+    k = captured < 8 ? captured : 8;
+    if (k > rc)
+        k = rc;
+
+    st->cap_n = k;
+    st->cap_base = captured - k + 1;
+    for (i = 0; i < k; i++) {
+        int seq = st->cap_base + i;
+
+        st->cap_fp[i] = slot_ring_num(st, seq);
+    }
+}
+
+static uint32_t cap_num(struct me_state *st, int seq)
+{
+    if (seq < st->cap_base || seq >= st->cap_base + st->cap_n)
+        return 0;
+    return st->cap_fp[seq - st->cap_base];
+}
+
+/* --- selection model --------------------------------------------------- */
+static int fp_in_window(struct me_state *st, uint32_t fp)
+{
+    int i;
+
+    for (i = 0; i < st->cap_n; i++)
+        if (st->cap_fp[i] == fp)
+            return 1;
+    return 0;
+}
+
+static int selection_find(struct me_state *st, uint32_t fp)
+{
+    int i;
+
+    for (i = 0; i < st->sel_count; i++)
+        if (st->sel_fp[i] == fp)
+            return i;
+    return -1;
+}
+
+static void selection_clear(struct me_state *st)
+{
+    int i;
+
+    st->sel_count = 0;
+    for (i = 0; i < ME_MAX_SEL; i++) {
+        st->sel_fp[i] = 0;
+        st->sel_seq[i] = 0;
+    }
+    st->selected_seq = 0;
+    st->selected_num = 0;
+}
+
+static void selection_sync(struct me_state *st)
+{
+    volatile uint32_t *p;
+
+    if (st->sel_count > 0) {
+        st->selected_seq = st->sel_seq[0];
+        st->selected_num = (int)st->sel_fp[0];
+    } else {
+        st->selected_seq = 0;
+        st->selected_num = 0;
+    }
+    p = hook_slot(st);
+    if (!p)
+        return;
+    p[SLOTW(ME_SLOT_SEL_SEQ)] = (uint32_t)st->selected_seq;
+    p[SLOTW(ME_SLOT_SEL_NUM)] = (uint32_t)st->selected_num;
+    p[SLOTW(ME_SLOT_SEL_VALID)] = st->sel_count > 0 ? 1u : 0u;
+}
+
+/* Drop selected numbers that are no longer in the current cap window. */
+static void selection_revalidate(struct me_state *st)
+{
+    int i, j = 0;
+
+    for (i = 0; i < st->sel_count; i++) {
+        if (!fp_in_window(st, st->sel_fp[i]))
+            continue;
+        st->sel_fp[j] = st->sel_fp[i];
+        st->sel_seq[j] = st->sel_seq[i];
+        j++;
+    }
+    st->sel_count = j;
+    selection_sync(st);
+}
+
+static int selection_ok(struct me_state *st)
+{
+    int i;
+
+    if (st->sel_count < 2 || st->sel_count > ME_MAX_SEL)
+        return 0;
+    for (i = 0; i < st->sel_count; i++)
+        if (st->sel_fp[i] == 0u || !fp_in_window(st, st->sel_fp[i]))
+            return 0;
+    return 1;
+}
+
+static void selection_toggle(struct me_state *st, int seq, uint32_t fp)
+{
+    int i, idx;
+
+    if (fp == 0u || seq < 1)
+        return;
+    idx = selection_find(st, fp);
+    if (idx >= 0) {
+        for (i = idx; i + 1 < st->sel_count; i++) {
+            st->sel_fp[i] = st->sel_fp[i + 1];
+            st->sel_seq[i] = st->sel_seq[i + 1];
+        }
+        st->sel_fp[st->sel_count - 1] = 0;
+        st->sel_seq[st->sel_count - 1] = 0;
+        st->sel_count--;
+    } else if (st->sel_count < ME_MAX_SEL) {
+        st->sel_fp[st->sel_count] = fp;
+        st->sel_seq[st->sel_count] = seq;
+        st->sel_count++;
+    } else {
+        return;
+    }
+    st->merge_error = 0;
+    selection_sync(st);
+    status_from_capture(st);
+    refresh(st);
+}
+
+/* --- slot request ------------------------------------------------------ */
+static void slot_zero(volatile uint32_t *p, uint32_t off, uint32_t words)
+{
+    uint32_t i;
+
+    for (i = 0; i < words; i++)
+        p[SLOTW(off) + i] = 0;
+}
+
+/* Zero every request/result field except the three the hook frees from: the
+ * accumulator, the allocator handle and the encoder output. */
+static void slot_zero_request(volatile uint32_t *p)
+{
+    slot_zero(p, ME_SLOT_CAPTURE, 2u);              /* capture, merge */
+    slot_zero(p, ME_SLOT_RING_COUNT, 10u);          /* count, head, ring[8] */
+    slot_zero(p, ME_SLOT_SEL_SEQ, 3u);              /* legacy seq/num/valid */
+    slot_zero(p, ME_SLOT_SEL_COUNT, 1u + 5u);  /* slot keeps 5 FP words */
+    slot_zero(p, ME_SLOT_PB_PTR, 10u);              /* PB_PTR..CONSUMED */
+    slot_zero(p, 0xB0u, 3u);                        /* reserved */
+    slot_zero(p, ME_SLOT_MSG, ME_MSG_WORDS);
+    slot_zero(p, 0x178u, 2u);                       /* reserved */
+}
+
+static void slot_config(struct me_state *st)
+{
+    volatile uint32_t *p;
+
+    st->merge_count = 0;
+    st->merge_state = st->enabled ? ME_HOOK_ARMED : ME_HOOK_IDLE;
+    p = hook_slot(st);
+    if (!p)
+        return;
+    p[0] = ME_SLOT_MAGIC;
+    slot_zero_request(p);
+    /* No frame target: the selection is the only merge count. */
+    p[SLOTW(ME_SLOT_FRAMES)] = 0;
+    p[SLOTW(ME_SLOT_BLEND)] = (uint32_t)st->blend;
+    p[SLOTW(ME_SLOT_STATE)] = (uint32_t)st->merge_state;
+}
+
+static void slot_clear(struct me_state *st)
+{
+    volatile uint32_t *p;
+
+    st->merge_count = 0;
+    st->merge_state = ME_HOOK_IDLE;
+    p = hook_slot(st);
+    if (!p)
+        return;
+    p[0] = ME_SLOT_MAGIC;
+    slot_zero_request(p);
+    p[SLOTW(ME_SLOT_STATE)] = ME_HOOK_IDLE;
+}
+
+static int slot_arm_merge(struct me_state *st)
+{
+    volatile uint32_t *p;
+    int i;
+
+    hook_check(st);
+    if (!st->hook_present || !st->enabled || !selection_ok(st))
+        return 0;
+
+    p = hook_slot(st);
+    if (!p)
+        return 0;
+    p[0] = ME_SLOT_MAGIC;
+    p[SLOTW(ME_SLOT_MERGE)] = 0;
+    p[SLOTW(ME_SLOT_LASTDEST)] = 0;
+    p[SLOTW(ME_SLOT_FRAMES)] = (uint32_t)st->sel_count;
+    p[SLOTW(ME_SLOT_BLEND)] = (uint32_t)st->blend;
+    p[SLOTW(ME_SLOT_SEL_SEQ)] = (uint32_t)st->selected_seq;
+    p[SLOTW(ME_SLOT_SEL_NUM)] = (uint32_t)st->selected_num;
+    p[SLOTW(ME_SLOT_SEL_VALID)] = 1u;
+    p[SLOTW(ME_SLOT_SEL_COUNT)] = (uint32_t)st->sel_count;
+    for (i = 0; i < 5; i++)          /* clear the whole slot FP array */
+        p[SLOTW(ME_SLOT_SEL_FP) + i] = 0;
+    for (i = 0; i < st->sel_count; i++)
+        p[SLOTW(ME_SLOT_SEL_FP) + i] = st->sel_fp[i];
+    p[SLOTW(ME_SLOT_PB_PTR)] = 0;   /* the hook resolves it in playback */
+    p[SLOTW(ME_SLOT_CUR_FP)] = 0;
+    p[SLOTW(ME_SLOT_CUR_IDX)] = 0xFFFFFFFFu;
+    p[SLOTW(ME_SLOT_NEXT_IDX)] = 0;
+    p[SLOTW(ME_SLOT_JUMPING)] = 0;
+    p[SLOTW(ME_SLOT_TARGET_FP)] = 0;
+    p[SLOTW(ME_SLOT_RETRIES)] = 0;
+    p[SLOTW(ME_SLOT_LAST_FP)] = 0;
+    p[SLOTW(ME_SLOT_ENTRY_DONE)] = 0;
+    p[SLOTW(ME_SLOT_CONSUMED)] = 0;
+    slot_zero(p, ME_SLOT_MSG, ME_MSG_WORDS);
+    __sync_synchronize();
+    p[SLOTW(ME_SLOT_STATE)] = ME_HOOK_WAIT;
+
+    st->merge_total = st->sel_count;
+    st->merge_count = 0;
+    st->merge_state = ME_HOOK_WAIT;
+    return 1;
+}
+
+static void apply_camera(struct me_state *st, int on)
+{
+    void *obj = FW_GET_OBJ();
+
+    slot_config(st);
+    if (!obj)
+        return;
+
+    FW_SET_HDR(obj, 0, 1);
+    FW_SET_FILL(obj, 0, 1);
+    FW_SET_BKT_SUP(obj, 0, 1);     /* separate presses, no AE bracket */
+    (void)on;
+}
+
+static void status_set(struct me_state *st, int status)
+{
+    st->status = status;
+    if (status == ST_CAPTURED) {
+        int n = st->captured;
+        st->status_text[0] = 'C';
+        st->status_text[1] = 'a';
+        st->status_text[2] = 'p';
+        st->status_text[3] = 't';
+        st->status_text[4] = 'u';
+        st->status_text[5] = 'r';
+        st->status_text[6] = 'e';
+        st->status_text[7] = 'd';
+        st->status_text[8] = ' ';
+        st->status_text[9] = (char)('0' + (n > 9 ? 9 : n));
+        st->status_text[10] = 0;
+    } else if (status == ST_MERGING) {
+        const char *s = "Developing ";
+        int i = 0;
+        int n = st->merge_count;
+        int f = st->merge_total;
+        while (s[i]) {
+            st->status_text[i] = s[i];
+            i++;
+        }
+        st->status_text[i++] = (char)('0' + (n > 9 ? 9 : n));
+        st->status_text[i++] = '/';
+        st->status_text[i++] = (char)('0' + (f > 9 ? 9 : f));
+        st->status_text[i] = 0;
+    } else if (status == ST_DONE) {
+        /* The merge result is a BSS string: the pack's "Done" was too vague. */
+        const char *s = "Merged";
+        int i = 0;
+
+        while (s[i]) {
+            st->status_text[i] = s[i];
+            i++;
+        }
+        st->status_text[i] = 0;
+    }
+}
+
+static const char *status_ptr(struct me_state *st)
+{
+    if (st->status == ST_CAPTURED || st->status == ST_MERGING ||
+        st->status == ST_DONE)
+        return st->status_text;
+    return txt(st, (uint32_t)T_IDLE + (uint32_t)st->status);
+}
+
+/* The hook owns the slot while a merge is armed or running; the UI must not
+ * clear/rewrite the request (Reset) or reopen the picker mid-merge. */
+static int merge_busy(struct me_state *st)
+{
+    return st->merge_state == ME_HOOK_WAIT ||
+           st->merge_state == ME_HOOK_MERGING;
+}
+
+/* Reset may cancel an armed-but-not-started merge (state WAIT); it must not
+ * clear the slot while the hook is actually running. */
+static int merge_running(struct me_state *st)
+{
+    return st->merge_state == ME_HOOK_MERGING;
+}
+
+/* READY means "the explicit selection can be merged".  The captured count is
+ * only a progress report; the selection is the sole merge count. */
+static void status_from_capture(struct me_state *st)
+{
+    /* A finished merge keeps its message until a new Merge replaces it.  The
+     * picker/Blend paths call this to recompute Ready/Captured; while the hook
+     * still reports DONE that recomputation would overwrite "Merged". */
+    if (st->status == ST_DONE && slot_state(st) == ME_HOOK_DONE)
+        return;
+    if (selection_ok(st))
+        status_set(st, ST_READY);
+    else if (st->captured > 0)
+        status_set(st, ST_CAPTURED);
+    else
+        status_set(st, ST_ARMED);
+}
+
+/* Copy a short guard/guide message into BSS (the UI keeps the pointer). */
+static void guide_set(struct me_state *st, const char *s)
+{
+    uint32_t i = 0;
+
+    while (s[i] && i < sizeof(st->guide_text) - 1u) {
+        st->guide_text[i] = s[i];
+        i++;
+    }
+    st->guide_text[i] = 0;
+}
+
+/* The armed-but-idle footer: one Play press starts the merge.  Built in BSS
+ * so the pack needs no text. */
+static void guide_wait(struct me_state *st)
+{
+    guide_set(st, "Play to merge");
+}
+
+/* The merge-success footer: "Saved FPnnnnnn.JPG", where the six digits are the
+ * numeric file number the hook published at ME_SLOT_FILENO (its merge output is
+ * \DCIM\110SIGMA\FPnnnnnn.JPG).  Format with the place[] subtraction table,
+ * like name_build: no integer division and no libcall.  A zero value means the
+ * hook published no name (its fallback), so say just "Saved" instead of
+ * inventing digits; values past six digits clamp to 999999.  "Saved
+ * FP000001.JPG" is 18 characters plus NUL, inside guide_text[32]. */
+static void guide_saved(struct me_state *st)
+{
+    volatile uint32_t *p = slot_ok(st);
+    uint32_t num = p ? p[SLOTW(ME_SLOT_FILENO)] : 0u;
+    uint32_t lo = 0, hi = 0;
+    int i;
+
+    if (num == 0u) {
+        st->guide_text[0] = 'S';
+        st->guide_text[1] = 'a';
+        st->guide_text[2] = 'v';
+        st->guide_text[3] = 'e';
+        st->guide_text[4] = 'd';
+        st->guide_text[5] = 0;
+        return;
+    }
+    if (num > 999999u)
+        num = 999999u;
+
+    /* Six zero-padded digits, packed into two words so every store to
+     * guide_text is aligned: no unaligned word access. */
+    for (i = 0; i < 6; i++) {
+        uint32_t dig = 0;
+        uint32_t ch;
+
+        while (num >= st->place[i]) {
+            num -= st->place[i];
+            dig++;
+        }
+        ch = (uint32_t)('0' + dig);
+        if (i < 4)
+            lo |= ch << (8 * i);
+        else
+            hi |= ch << (8 * (i - 4));
+    }
+
+    put_word(st->guide_text, 0, 0x65766153u);            /* "Save" */
+    put_word(st->guide_text, 1, 0x50462064u);            /* "d FP" */
+    put_word(st->guide_text, 2, lo);                     /* digits 1-4 */
+    put_word(st->guide_text, 3, hi | 0x4A2E0000u);       /* digits 5-6, ".J" */
+    put_word(st->guide_text, 4, 0x00004750u);            /* "PG\0\0" */
+}
+
+static const char *footer_text(struct me_state *st)
+{
+    if (st->merge_error)
+        return st->guide_text;
+    if (st->status == ST_DONE) {
+        guide_saved(st);
+        return st->guide_text;
+    }
+    if (st->merge_count == 0 && st->merge_state == ME_HOOK_WAIT) {
+        guide_wait(st);
+        return st->guide_text;
+    }
+    return txt(st, T_PAGE_HINT);
+}
+
+/* Logical row for a physical page slot (1..5), or -1 when the slot is empty.
+ * page 1: Multi Exposure, Merge, Select, Blend, Status; page 2: Reset in
+ * slot 1, slots 2-5 hidden.  A function, not a static const table: the v4
+ * loader maps .text only, so a table would land in .rodata and never load. */
+static int row_at(int page, uint32_t slot)
+{
+    if (page == 0)
+        return slot >= 1u && slot <= 5u ? (int)slot - 1 : -1;
+    if (page == 1)
+        return slot == 1u ? 5 : -1;
+    return -1;
+}
+
+static void init_rows(struct me_state *st)
+{
+    uint32_t i;
+
+    for (i = 0; i < ME_ROWS; i++) {
+        st->rows[i].name = T_BLANK;
+        st->rows[i].kind = R_STATUS;
+        st->rows[i].n = 0;
+        st->rows[i].min = 0;
+        st->rows[i].value = 0;
+        st->rows[i].choice[0] = T_BLANK;
+        st->rows[i].choice[1] = T_BLANK;
+        st->rows[i].choice[2] = T_BLANK;
+        st->rows[i].choice[3] = T_BLANK;
+    }
+
+    st->rows[0].name = T_MULTI;
+    st->rows[0].kind = R_TOGGLE;
+    st->rows[0].n = 2;
+    st->rows[0].value = &st->enabled;
+    st->rows[0].choice[0] = T_OFF;
+    st->rows[0].choice[1] = T_ON;
+
+    st->rows[1].name = T_MERGE;
+    st->rows[1].kind = R_MERGE;
+
+    st->rows[2].name = T_SELECT;
+    st->rows[2].kind = R_SELECT;
+
+    st->rows[3].name = T_BLEND;
+    st->rows[3].kind = R_BLEND;
+    st->rows[3].n = 4;
+    st->rows[3].value = &st->blend;
+    st->rows[3].choice[0] = T_ADD;
+    st->rows[3].choice[1] = T_AVERAGE;
+    st->rows[3].choice[2] = T_BRIGHTEST;
+    st->rows[3].choice[3] = T_DARKEST;
+
+    st->rows[4].name = T_STATUS;
+    st->rows[4].kind = R_STATUS;
+
+    st->rows[5].name = T_RESET;
+    st->rows[5].kind = R_RESET;
+}
+
+static void init_state(struct me_state *st)
+{
+    uint32_t *p = (uint32_t *)st;
+    uint32_t n = sizeof(*st) / 4;
+    uint32_t i;
+
+    for (i = 0; i < n; i++)
+        p[i] = 0;
+
+    st->magic = ME_MAGIC;
+    st->format = 0;
+    st->blend = 1;
+    st->status = ST_IDLE;
+
+    st->place[0] = 100000u;
+    st->place[1] = 10000u;
+    st->place[2] = 1000u;
+    st->place[3] = 100u;
+    st->place[4] = 10u;
+    st->place[5] = 1u;
+    st->sel_text[0] = '*';
+    st->sel_text[1] = 0;
+
+    /* "OK toggle, MENU back" */
+    st->sel_footer[0] = 'O';
+    st->sel_footer[1] = 'K';
+    st->sel_footer[2] = ' ';
+    st->sel_footer[3] = 't';
+    st->sel_footer[4] = 'o';
+    st->sel_footer[5] = 'g';
+    st->sel_footer[6] = 'g';
+    st->sel_footer[7] = 'l';
+    st->sel_footer[8] = 'e';
+    st->sel_footer[9] = ',';
+    st->sel_footer[10] = ' ';
+    st->sel_footer[11] = 'M';
+    st->sel_footer[12] = 'E';
+    st->sel_footer[13] = 'N';
+    st->sel_footer[14] = 'U';
+    st->sel_footer[15] = ' ';
+    st->sel_footer[16] = 'b';
+    st->sel_footer[17] = 'a';
+    st->sel_footer[18] = 'c';
+    st->sel_footer[19] = 'k';
+    st->sel_footer[20] = 0;
+
+    st->cap_base = 0;
+    st->cap_n = 0;
+    st->merge_total = 0;
+
+    /* "Multi Exposure" */
+    put_word(st->title, 0, 0x746C754Du);
+    put_word(st->title, 1, 0x78452069u);
+    put_word(st->title, 2, 0x75736F70u);
+    put_word(st->title, 3, 0x00006572u);
+
+    init_rows(st);
+}
+
+static void slot_blank(struct me_state *st, uint32_t k)
+{
+    uint32_t j;
+
+    post_i(st, V_VISIBLE(k), 0);
+    post_i(st, V_LOCK(k), 1);
+    post_s(st, V_N(k), txt(st, T_BLANK));
+    post_s(st, V_A(k), txt(st, T_BLANK));
+    for (j = 0; j < 3; j++)
+        post_s(st, V_I(k, j), txt(st, T_BLANK));
+    post_i(st, V_DEFAULT(k), 0);
+    post_i(st, V_MAX(k), 0);
+    post_i(st, V_POPH(k), 0);
+    post_i(st, V_JUMP(k), 0);
+    post_i(st, V_TOG(k), 0);
+    post_i(st, V_TOFF(k), 0);
+    post_i(st, V_TON(k), 0);
+}
+
+/* "FPnnnnnn" from the ring number, or "Capture N" before the ring probe has
+ * produced a number.  Same place[] subtraction as the guide: no division. */
+static void name_build(struct me_state *st, char *d, int seq, uint32_t num)
+{
+    int i;
+
+    if (num != 0) {
+        if (num > 999999u)
+            num = 999999u;
+        d[0] = 'F';
+        d[1] = 'P';
+        for (i = 0; i < 6; i++) {
+            uint32_t dig = 0;
+            while (num >= st->place[i]) {
+                num -= st->place[i];
+                dig++;
+            }
+            d[2 + i] = (char)('0' + dig);
+        }
+        d[8] = 0;
+    } else {
+        d[0] = 'C';
+        d[1] = 'a';
+        d[2] = 'p';
+        d[3] = 't';
+        d[4] = 'u';
+        d[5] = 'r';
+        d[6] = 'e';
+        d[7] = ' ';
+        d[8] = (char)('0' + (seq > 9 ? 9 : seq));
+        d[9] = 0;
+    }
+}
+
+/* The Select row's value on FT_MEXP: "None" or "N selected". */
+static void sel_name_build(struct me_state *st)
+{
+    volatile char *d = st->sel_name;
+
+    if (st->sel_count == 0) {
+        d[0] = 'N';
+        d[1] = 'o';
+        d[2] = 'n';
+        d[3] = 'e';
+        d[4] = 0;
+    } else {
+        int n = st->sel_count > 9 ? 9 : st->sel_count;
+
+        d[0] = (char)('0' + n);
+        d[1] = ' ';
+        d[2] = 's';
+        d[3] = 'e';
+        d[4] = 'l';
+        d[5] = 'e';
+        d[6] = 'c';
+        d[7] = 't';
+        d[8] = 'e';
+        d[9] = 'd';
+        d[10] = 0;
+    }
+}
+
+static void blend_page_fill(struct me_state *st);
+static void blend_page_open(struct me_state *st);
+static uint32_t blend_key(uintptr_t desc);
+
+/* FT_MEPS: the last five capture sequences.  Each row shows its FP number from
+ * the count hook's ring ("Capture N" when the slot is still 0), a "*" when
+ * selected.  OK toggles and stays on the page; MENU is the only way back. */
+static void select_page_fill(struct me_state *st)
+{
+    int count = st->captured;
+    int start = count > 5 ? count - 4 : 1;
+    uint32_t k;
+
+    for (k = 1; k <= 5; k++) {
+        int seq = start + (int)k - 1;
+
+        if (count == 0 && k == 1u) {
+            /* Keep one blank row visible as the focus/MENU anchor; with no
+             * row at all the picker could not go back (camera finding). */
+            st->ring_name[0][0] = 0;
+            post_i(st, S_VISIBLE(k), 1);
+            post_s(st, S_N(k), txt(st, T_BLANK));
+            post_s(st, S_A(k), txt(st, T_BLANK));
+        } else if (seq >= 1 && seq <= count) {
+            uint32_t num = cap_num(st, seq);
+
+            name_build(st, st->ring_name[k - 1u], seq, num);
+            post_i(st, S_VISIBLE(k), 1);
+            post_s(st, S_N(k), st->ring_name[k - 1u]);
+            post_s(st, S_A(k),
+                   num != 0u && selection_find(st, num) >= 0
+                       ? st->sel_text
+                       : txt(st, T_BLANK));
+        } else {
+            st->ring_name[k - 1u][0] = 0;
+            post_i(st, S_VISIBLE(k), 0);
+            post_s(st, S_N(k), txt(st, T_BLANK));
+            post_s(st, S_A(k), txt(st, T_BLANK));
+        }
+    }
+    post_s(st, S_OK, count > 0 ? st->sel_footer : txt(st, T_PICK));
+}
+
+static void select_page_open(struct me_state *st)
+{
+    refresh(st);
+    cap_refresh(st);
+    selection_revalidate(st);
+    select_page_fill(st);
+    /* Anchor entry focus on row 1 even when the previous picker session left
+     * MS_Focus on a row that is now hidden (an empty or shorter list).  With
+     * no focused row the page's MENU action disappears and MENU cannot
+     * return (camera finding).  Row 1 keeps the stock Y5_1 ids. */
+    fpui_set(st->ui, S_FOCUS, ME_FOCUS_ROW);
+    fpui_open(st->svc, txt(st, T_SELPAGE));
+}
+
+/* FT_MEBL: the four blend choices as popup-free jump rows.  The row whose
+ * index equals st->blend shows "*" in the value column; OK opens the page and
+ * a row key picks that blend and returns to FT_MEXP. */
+static void blend_page_fill(struct me_state *st)
+{
+    uint32_t k;
+
+    for (k = 1; k <= 4; k++) {
+        post_s(st, B_N(k), txt(st, st->rows[3].choice[k - 1u]));
+        post_s(st, B_A(k),
+               st->blend == (int)(k - 1u) ? st->sel_text : txt(st, T_BLANK));
+    }
+    post_s(st, B_OK, txt(st, T_BLENDPICK));
+}
+
+static void blend_page_open(struct me_state *st)
+{
+    if (merge_busy(st))
+        return;
+    blend_page_fill(st);
+    fpui_set(st->ui, B_FOCUS, ME_FOCUS_ROW);
+    fpui_open(st->svc, txt(st, T_BLENDPAGE));
+}
+
+/* FT_MEBL row OK: its key is 1..4.  A pick writes the slot's blend field and
+ * returns to the main page; MENU is the pack's Return request. */
+static uint32_t blend_key(uintptr_t desc)
+{
+    struct me_state *st = ctx();
+    uint32_t key;
+
+    if (!st || !st->ui)
+        return 0;
+
+    key = fpui_value(desc);
+    if (key >= 1u && key <= 4u && !merge_busy(st)) {
+        volatile uint32_t *p;
+
+        st->blend = (int)key - 1;
+        st->merge_error = 0;
+        p = hook_slot(st);
+        if (p)
+            p[SLOTW(ME_SLOT_BLEND)] = (uint32_t)st->blend;
+        if (st->enabled)
+            status_from_capture(st);
+        else
+            status_set(st, ST_IDLE);
+        refresh(st);
+        fpui_set(st->ui, B_KEY, 0);
+        fpui_open(st->svc, txt(st, T_PAGE));
+    } else {
+        fpui_set(st->ui, B_KEY, 0);
+    }
+    return 0;
+}
+
+static void refresh(struct me_state *st)
+{
+    uint32_t k;
+
+    if (!st->ui)
+        return;
+
+    if (st->enabled && st->hook_present && !st->merge_error) {
+        int hs = slot_state(st);
+        int n;
+
+        st->merge_state = hs;
+        if (hs == ME_HOOK_ERROR) {
+            status_set(st, ST_ERROR);
+        } else if (hs == ME_HOOK_DONE) {
+            status_set(st, ST_DONE);
+        } else if (hs == ME_HOOK_WAIT) {
+            if (st->merge_total == 0)
+                st->merge_total = st->sel_count;
+            st->merge_count = slot_merge_count(st);
+            status_set(st, ST_MERGING);
+        } else if (hs == ME_HOOK_MERGING) {
+            if (st->merge_total == 0)
+                st->merge_total = st->sel_count;
+            st->merge_count = slot_merge_count(st);
+            status_set(st, ST_MERGING);
+        } else {
+            n = slot_capture(st);
+            if (n != st->captured) {
+                st->captured = n;
+                cap_refresh(st);
+                selection_revalidate(st);
+                status_from_capture(st);
+            } else if (st->status >= ST_DEVELOPING) {
+                status_from_capture(st);
+            }
+        }
+    } else if (st->merge_error) {
+        status_set(st, ST_ERROR);
+    }
+
+    /* slot 0 is the title row while paged */
+    post_i(st, V_VISIBLE(0), 0);
+    post_i(st, V_LOCK(0), 1);
+
+    for (k = 1; k < ME_SLOTS; k++) {
+        int i = row_at(st->page, k);
+        struct mrow *r;
+        uint32_t j;
+        uint32_t sel = 0;
+
+        if (i < 0) {
+            slot_blank(st, k);
+            continue;
+        }
+
+        r = &st->rows[i];
+        post_i(st, V_VISIBLE(k), 1);
+        post_i(st, V_LOCK(k), 0);
+        post_s(st, V_N(k), txt(st, r->name));
+
+        if (r->kind == R_TOGGLE || r->kind == R_LIST) {
+            uint32_t v = (uint32_t)*r->value;
+            if (v < r->min)
+                v = r->min;
+            sel = v - r->min;
+            if (sel >= r->n)
+                sel = r->n - 1u;
+            post_s(st, V_A(k), txt(st, r->choice[sel]));
+            post_i(st, V_DEFAULT(k), sel);
+            post_i(st, V_MAX(k), r->n - 1u);
+            post_i(st, V_POPH(k), r->n * 81u);
+            for (j = 0; j < 3; j++)
+                post_s(st, V_I(k, j), j < r->n ? txt(st, r->choice[j]) : txt(st, T_BLANK));
+        } else if (r->kind == R_BLEND) {
+            uint32_t v = (uint32_t)*r->value;
+
+            if (v > 3u)
+                v = 1u;
+            sel = v;
+            post_s(st, V_A(k), txt(st, r->choice[sel]));
+            post_i(st, V_DEFAULT(k), sel);
+            post_i(st, V_MAX(k), 0);
+            post_i(st, V_POPH(k), 0);
+            for (j = 0; j < 3; j++)
+                post_s(st, V_I(k, j), txt(st, T_BLANK));
+        } else {
+            const char *value = txt(st, T_BLANK);
+
+            if (r->kind == R_STATUS) {
+                value = status_ptr(st);
+            } else if (r->kind == R_SELECT) {
+                sel_name_build(st);
+                value = st->sel_name;
+            }
+            post_s(st, V_A(k), value);
+            post_i(st, V_DEFAULT(k), 0);
+            post_i(st, V_MAX(k), 0);
+            post_i(st, V_POPH(k), 0);
+            for (j = 0; j < 3; j++)
+                post_s(st, V_I(k, j), txt(st, T_BLANK));
+        }
+
+        post_i(st, V_JUMP(k), (r->kind == R_SELECT || r->kind == R_BLEND) ? 1u : 0u);
+        post_i(st, V_TOG(k), 0);
+        post_i(st, V_TOFF(k), 0);
+        post_i(st, V_TON(k), 0);
+    }
+
+    post_s(st, V_PAGE, txt(st, st->page == 0 ? T_PAGE1 : T_PAGE2));
+    post_i(st, V_TITLE, 1);          /* paged: title row visible */
+    post_i(st, V_HEAD, 0);
+    post_s(st, V_VERSION, txt(st, T_VER));
+    post_s(st, V_OK, footer_text(st));
+
+    for (k = 1; k <= 7; k++) {
+        post_i(st, V_TAB(0, k), k <= ME_PAGES ? 1 : 0);
+        post_i(st, V_TAB(1, k), k == (uint32_t)st->page + 1u ? 1 : 0);
+        post_i(st, V_TAB(2, k), (k - 1u) * 512u);
+        post_i(st, V_TAB(3, k), 512u);
+    }
+}
+
+static void page_set(struct me_state *st, int p)
+{
+    if (p < 0 || p >= (int)ME_PAGES)
+        return;
+    st->page = p;
+    refresh(st);
+    /* Keep focus on the page-tab row (3451): Down then starts at slot 1 and
+     * Left/Right stay with the sup instead of the stock pager. */
+    fpui_set(st->ui, V_FOCUS, ME_FOCUS_ROW);
+}
+
+static void merge_start(struct me_state *st)
+{
+    if (st->merge_state == ME_HOOK_WAIT || st->merge_state == ME_HOOK_MERGING)
+        return;
+
+    refresh(st);
+    cap_refresh(st);
+    selection_revalidate(st);
+
+    if (!st->hook_present || !st->enabled) {
+        st->merge_error = 1;
+        guide_set(st, "Enable first");
+        status_set(st, ST_ERROR);
+        refresh(st);
+        return;
+    }
+    /* No ring numbers (or nothing selected) is a numbers problem first; the
+     * picker cannot produce an FP number without the hook's ring. */
+    if (st->cap_n == 0) {
+        st->merge_error = 1;
+        guide_set(st, "No numbers");
+        status_set(st, ST_ERROR);
+        refresh(st);
+        return;
+    }
+    if (st->sel_count < 2) {
+        st->merge_error = 1;
+        guide_set(st, "Pick 2-4");
+        status_set(st, ST_ERROR);
+        refresh(st);
+        return;
+    }
+    if (!selection_ok(st)) {
+        st->merge_error = 1;
+        guide_set(st, "No numbers");
+        status_set(st, ST_ERROR);
+        refresh(st);
+        return;
+    }
+
+    if (!slot_arm_merge(st)) {
+        st->merge_error = 1;
+        guide_set(st, "Merge busy");
+        status_set(st, ST_ERROR);
+        refresh(st);
+        return;
+    }
+    st->merge_error = 0;
+    st->merge_count = 0;
+    st->merge_total = st->sel_count;
+    status_set(st, ST_MERGING);
+    refresh(st);
+}
+
+/* FT_MEPS row OK: its key is 1..5 (the list rows' own FT_Key contract).  A
+ * toggle stays on the picker; MENU is the pack's Return request. */
+static uint32_t meps_key(uintptr_t desc)
+{
+    struct me_state *st = ctx();
+    uint32_t key;
+
+    if (!st || !st->ui)
+        return 0;
+
+    key = fpui_value(desc);
+    if (key >= 1u && key <= 5u) {
+        int count = st->captured;
+        int start = count > 5 ? count - 4 : 1;
+        int seq = start + (int)key - 1;
+
+        if (seq >= 1 && seq <= count) {
+            uint32_t fp = cap_num(st, seq);
+
+            if (fp != 0u)
+                selection_toggle(st, seq, fp);
+        }
+        select_page_fill(st);
+        refresh(st);
+    }
+
+    fpui_set(st->ui, S_KEY, 0);
+    return 0;
+}
+
+/* Reset row: back to Idle with no captures or selection.  The hook's own
+ * handle/output fields survive; slot_clear leaves them for it to free. */
+static void mexp_reset(struct me_state *st)
+{
+    st->enabled = 0;
+    st->captured = 0;
+    st->merge_count = 0;
+    st->merge_state = 0;
+    st->merge_error = 0;
+    selection_clear(st);
+    st->cap_n = 0;
+    st->cap_base = 0;
+    slot_clear(st);
+    apply_camera(st, 0);
+    status_set(st, ST_IDLE);
+    refresh(st);
+}
+
+static uint32_t mexp_key(uintptr_t desc)
+{
+    struct me_state *st = ctx();
+    uint32_t key;
+
+    if (!st || !st->ui)
+        return 0;
+
+    key = fpui_value(desc);
+    if (key == 10u || key == 11u) {
+        page_set(st, st->page + (key == 11u ? 1 : -1));
+    } else if (key >= 42u && key <= 46u) {
+        int i = row_at(st->page, key - 41u);
+
+        if (i >= 0) {
+            switch (st->rows[i].kind) {
+            case R_SELECT:
+                if (!merge_busy(st))
+                    select_page_open(st);
+                break;
+            case R_BLEND:
+                if (!merge_busy(st))
+                    blend_page_open(st);
+                break;
+            case R_MERGE:
+                merge_start(st);
+                break;
+            case R_RESET:
+                if (!merge_running(st))
+                    mexp_reset(st);
+                break;
+            default:
+                break;
+            }
+        }
+    }
+
+    fpui_set(st->ui, V_KEY, 0);
+    return 0;
+}
+
+static uint32_t mexp_choice(uintptr_t desc, uint32_t slot)
+{
+    struct me_state *st = ctx();
+    uint32_t choice;
+    int i;
+    struct mrow *r;
+
+    if (!st || !st->ui || slot < 1u || slot > 5u)
+        return 0;
+
+    choice = fpui_value(desc);
+    if (choice == 255u)
+        return 0;
+
+    i = row_at(st->page, slot);
+    if (i >= 0) {
+        r = &st->rows[i];
+        if ((r->kind == R_TOGGLE || r->kind == R_LIST) && choice < r->n) {
+            int merging = merge_busy(st);
+
+            /* Multi Exposure and Blend wait for the merge to finish. */
+            if (merging && (r->name == T_MULTI || r->name == T_BLEND)) {
+                fpui_set(st->ui, V_CHOICE(slot), 255u);
+                return 0;
+            }
+            *r->value = (int)(r->min + choice);
+            if (r->name == T_MULTI) {
+                st->captured = 0;
+                st->merge_error = 0;
+                selection_clear(st);
+                st->cap_n = 0;
+                st->cap_base = 0;
+                slot_config(st);
+                apply_camera(st, st->enabled);
+                status_set(st, st->enabled ? ST_ARMED : ST_IDLE);
+            } else if (r->name == T_BLEND) {
+                volatile uint32_t *p;
+
+                st->merge_error = 0;
+                p = hook_slot(st);
+                if (p)
+                    p[SLOTW(ME_SLOT_BLEND)] = (uint32_t)st->blend;
+                if (st->enabled)
+                    status_from_capture(st);
+                else
+                    status_set(st, ST_IDLE);
+            }
+            refresh(st);
+        }
+    }
+
+    fpui_set(st->ui, V_CHOICE(slot), 255u);
+    return 0;
+}
+
+static uint32_t mexp_choice1(uintptr_t d) { return mexp_choice(d, 1); }
+static uint32_t mexp_choice2(uintptr_t d) { return mexp_choice(d, 2); }
+static uint32_t mexp_choice3(uintptr_t d) { return mexp_choice(d, 3); }
+static uint32_t mexp_choice4(uintptr_t d) { return mexp_choice(d, 4); }
+static uint32_t mexp_choice5(uintptr_t d) { return mexp_choice(d, 5); }
+
+static int mexp_open(void *arg)
+{
+    struct me_state *st = (struct me_state *)arg;
+
+    if (!st->ui)
+        return SL_BADARG;
+
+    st->page = 0;
+    selection_revalidate(st);
+    if (!st->merge_error) {
+        if (st->enabled && st->hook_present &&
+            slot_state(st) == ME_HOOK_DONE)
+            status_set(st, ST_DONE);
+        else if (st->enabled && st->captured > 0)
+            status_from_capture(st);
+        else
+            status_set(st, st->enabled ? ST_ARMED : ST_IDLE);
+    }
+    refresh(st);
+    fpui_set(st->ui, V_FOCUS, ME_FOCUS_ROW);   /* the page-tab row, not the tab bar */
+    return fpui_open(st->svc, txt(st, T_PAGE));
+}
+
+/* "\fpSup\MultiExposure_v0.2.2.BIN" -> "\fpSup\UI\..." */
+static int ui_path(char *out, const char *self)
+{
+    uint32_t n = 0;
+    uint32_t cut = 0;
+    uint32_t o = 0;
+    uint32_t i;
+
+    while (self[n]) {
+        if (self[n] == '\\')
+            cut = n;
+        n++;
+    }
+    if (!cut || n + 4u > 64u)
+        return 0;
+
+    for (i = 0; i <= cut; i++)
+        out[o++] = self[i];
+    out[o++] = 'U';
+    out[o++] = 'I';
+    out[o++] = '\\';
+    for (i = cut + 1u; i <= n; i++)
+        out[o++] = self[i];
+    return 1;
+}
+
+/* The FT4S pack build.py appended to this same FSB4 file, viewed through the
+ * block's alias.  The loader passes the cached alias (SL_F_CACHED_OK), so the
+ * pack is already where fpui_install() wants it; the uncached range guard is
+ * only for a loader that runs the sup uncached.  No copy, no publish: the
+ * loader published the block before sup_entry. */
+static const void *mexp_embedded_ui(void *block, uint32_t file_len)
+{
+    uintptr_t p;
+    uint32_t a;
+
+    if (!ME_UI_PACK_SIZE || ME_UI_PACK_OFF > file_len ||
+        ME_UI_PACK_SIZE > file_len - ME_UI_PACK_OFF)
+        return 0;
+    p = (uintptr_t)block + ME_UI_PACK_OFF;
+    a = (uint32_t)p;
+    if (a < SL_ALIAS) {
+        if (a < 0x40000000u || a >= 0x80000000u)
+            return 0;
+        p = (uintptr_t)(a + SL_ALIAS);
+    }
+    return fpui_file((const void *)p) ? (const void *)p : 0;
+}
+
+int sup_entry(void *block, const struct sl_svc *svc, const char *path)
+{
+    const struct sl4_header *h = (const struct sl4_header *)block;
+    struct me_state *st = state_of(block);
+    const void *ui;
+
+    if (st->magic != ME_MAGIC)
+        init_state(st);
+
+    st->svc = svc;
+    st->ui = 0;
+    st->page = 0;
+    st->hook_ptr = mexp_install_hook(block, svc);
+    st->hook_present = st->hook_ptr != 0;
+
+    st->jump.kind = SL_ROW_JUMP;
+    st->jump.n_choices = 0;
+    st->jump.title = st->title;
+    st->jump.value = 0;
+    st->jump.get = 0;
+    st->jump.set = 0;
+    st->jump.choices = 0;
+    st->jump.open = mexp_open;
+    st->jump.arg = st;
+    if (svc->page_add(svc, &st->jump) < 0)
+        return SL_RELEASE;
+
+    if (svc->version < 6u)
+        return SL_KEEP;
+
+    ui = mexp_embedded_ui(block, h->file_len);
+    if (ui && fpui_install(svc, ui) != 0)
+        ui = 0;
+    if (!ui) {
+        if (!ui_path(st->uipath, path))
+            return SL_KEEP;
+        ui = fpui_read(svc, st->uipath);
+        if (!ui || fpui_install(svc, ui))
+            return SL_KEEP;
+    }
+
+    st->ui = ui;
+    *(volatile uint32_t *)(uintptr_t)&mexp_ctx = (uint32_t)(uintptr_t)st;
+    fpui_watch(ui, V_KEY, &mexp_key);
+    fpui_watch(ui, V_CHOICE(1), &mexp_choice1);
+    fpui_watch(ui, V_CHOICE(2), &mexp_choice2);
+    fpui_watch(ui, V_CHOICE(3), &mexp_choice3);
+    fpui_watch(ui, V_CHOICE(4), &mexp_choice4);
+    fpui_watch(ui, V_CHOICE(5), &mexp_choice5);
+    fpui_watch(ui, S_KEY, &meps_key);
+    fpui_watch(ui, B_KEY, &blend_key);
+    refresh(st);
+
+    return SL_KEEP;
+}
