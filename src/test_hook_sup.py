@@ -3,13 +3,16 @@
 
 The hook is no longer a separate sup: its ARM install entry is placed at
 combined file offset 0x4000.  The install copies the resident body from the
-combined file into a loader cave (the camera-verified warm-boot-safe path),
-zeroes the cave slot, patches the three stock sites to the cave and publishes
-MHF2.  This test loads the assembled install+body blob at a fake block, runs
-the install, checks the cave copy / site veneers / slot / return value, then
-exercises the count body and the first two merge transforms (copy + average).
-The ring/auto-advance details live in test_mexp_hook_ring.py; the encoder path
-is in test_mexp_hook_multi.py.
+combined file into this same loaded block's BSS at block + align8(file_len) +
+HOOK_BSS_OFF, zeroes the body's slot, patches the three stock sites to the body
+and publishes MHF2.  There is no cave_alloc: the test points svc->cave_alloc at
+a function that returns 0, so any accidental call would fail the install.
+
+This test builds a fake combined block (FSB4 header, the assembled hook blob at
++0x4000), runs the install, checks the body copy / site veneers / slot / return,
+then exercises the count body and the first two merge transforms (copy +
+average).  The ring/auto-advance details live in test_mexp_hook_ring.py; the
+encoder path is in test_mexp_hook_multi.py.
 """
 
 import pathlib
@@ -37,12 +40,14 @@ except ImportError:
     sys.exit("needs unicorn")
 
 SRC = HERE / "src" / "mexp_hook_sup.S"
-BIN = HERE / "out" / "MultiExposure_v0.8.0.BIN"
+BIN = HERE / "out" / "MultiExposure_v0.8.1.BIN"
 BUILD_H = HERE / "out" / "mexp_build.h"
 HOOK_INSTALL_OFF = 0x4000  # the combined file holds the hook install entry here
+HOOK_BSS_OFF = 0x1000  # body = block + align8(file_len) + HOOK_BSS_OFF
 BSS = 0x2000
-BLOCK = 0xC0740000  # combined block base (file offset 0x4000 in the real file)
-CAVE = 0xC0730000
+FILE_LEN = 0x8000  # fake FSB4 payload length used by the install test
+BLOCK = 0xC0740000  # combined block base
+BODY = BLOCK + FILE_LEN + HOOK_BSS_OFF  # BLOCK + 0x9000
 SVC = 0xC0752000
 SITE_COUNT = 0xC037D8F0
 SITE_MERGE = 0xC0427854
@@ -98,15 +103,18 @@ def main():
     slot_off = equ("SLOT_OFF")
     slot_words = equ("SLOT_WORDS")
     slot_bytes = slot_words * 4
-    cave_alloc = equ("CAVE_ALLOC")
 
-    # Shared layout (spec section 1) and the cave-copy source span.
+    # Shared layout (spec section 1) and the block-BSS body/slot window.
     assert install_off == 0
     assert body_off > 0, hex(body_off)
     assert slot_off == 0xDA0, hex(slot_off)
     assert slot_words == 0x60, slot_words
     assert body_size <= slot_off - 0x20 == 0xD80, hex(body_size)
-    assert slot_off + slot_bytes == cave_alloc == 0xF20
+    assert equ("HOOK_BSS_OFF") == HOOK_BSS_OFF, hex(equ("HOOK_BSS_OFF"))
+    assert HOOK_BSS_OFF + slot_off + slot_bytes <= BSS, (
+        hex(HOOK_BSS_OFF + slot_off + slot_bytes),
+        hex(BSS),
+    )
     assert len(blob) >= body_off + body_size, hex(len(blob))
     assert equ("S_MSG") == 0xBC
 
@@ -163,7 +171,6 @@ def main():
         0xC0360000,
         0xC0370000,
         0xC0420000,
-        0xC0730000,
         0xC0740000,
         0xC0750000,
         0xC3520000,
@@ -174,7 +181,24 @@ def main():
     ):
         mu.mem_map(base, 0x10000)
 
-    mu.mem_write(BLOCK, blob)
+    # Fake combined block: FSB4 header (file_len 0x8000) + the hook at +0x4000.
+    hdr = struct.pack(
+        "<12I",
+        0x34425346,  # FSB4
+        48,
+        FILE_LEN,
+        0xA000,  # block_size
+        0,  # entry
+        0x5058454D,  # "MEXP"
+        2,  # version
+        6,  # min_svc
+        1,  # SL_F_CACHED_OK
+        0,
+        0,
+        0,  # name_off
+    )
+    mu.mem_write(BLOCK, hdr)
+    mu.mem_write(BLOCK + HOOK_INSTALL_OFF, blob)
     mu.mem_write(STOP, struct.pack("<I", 0xEAFFFFFE))
     mu.mem_write(0xC000EABC, struct.pack("<I", 0xE12FFF1E))  # bx lr
     mu.mem_write(POST, struct.pack("<I", 0xE12FFF1E))  # bx lr
@@ -183,14 +207,13 @@ def main():
     mu.mem_write(SITE_MERGE + 8, struct.pack("<I", 0xE12FFF1E))
     mu.mem_write(SITE_FOPEN + 0x10, struct.pack("<I", 0xE12FFF1E))
 
-    # svc->cave_alloc = returns CAVE; svc->provide = returns 0
+    # svc->cave_alloc returns 0 (must NEVER be called now); provide returns 0.
     svc = bytearray(0x100)
     struct.pack_into("<I", svc, 20, 0xC0750100)
     struct.pack_into("<I", svc, 56, 0xC0750180)
     mu.mem_write(SVC, bytes(svc))
-    # movw r0,#0; movt r0,#0xC073; bx lr
-    mu.mem_write(0xC0750100, struct.pack("<III", 0xE3000000, 0xE34C0073, 0xE12FFF1E))
     # mov r0,#0; bx lr
+    mu.mem_write(0xC0750100, struct.pack("<II", 0xE3A00000, 0xE12FFF1E))
     mu.mem_write(0xC0750180, struct.pack("<II", 0xE3A00000, 0xE12FFF1E))
 
     # original worker/file-open entries, and a return at the resume points
@@ -201,28 +224,31 @@ def main():
         struct.pack("<IIII", 0xE92D4070, 0xE1A04000, 0xE1A05001, 0xE1A06002),
     )
 
-    mu.reg_write(UC_ARM_REG_R0, BLOCK)
-    mu.reg_write(UC_ARM_REG_R1, SVC)
-    mu.reg_write(UC_ARM_REG_R2, 0)
-    mu.reg_write(UC_ARM_REG_SP, STACK)
-    mu.reg_write(UC_ARM_REG_LR, STOP)
-    mu.reg_write(UC_ARM_REG_PC, BLOCK + install_off)
-    mu.emu_start(BLOCK + install_off, STOP, count=2_000_000)
+    def install():
+        mu.reg_write(UC_ARM_REG_R0, BLOCK)
+        mu.reg_write(UC_ARM_REG_R1, SVC)
+        mu.reg_write(UC_ARM_REG_R2, 0)
+        mu.reg_write(UC_ARM_REG_SP, STACK)
+        mu.reg_write(UC_ARM_REG_LR, STOP)
+        mu.reg_write(UC_ARM_REG_PC, BLOCK + HOOK_INSTALL_OFF + install_off)
+        mu.emu_start(BLOCK + HOOK_INSTALL_OFF + install_off, STOP, count=2_000_000)
+
+    install()
 
     merge_off = syms["merge_start"] - body_off
     fopen_off = syms["fopen_start"] - body_off
-    assert mu.reg_read(UC_ARM_REG_R0) == CAVE, hex(mu.reg_read(UC_ARM_REG_R0))
+    assert mu.reg_read(UC_ARM_REG_R0) == BODY, hex(mu.reg_read(UC_ARM_REG_R0))
     site = struct.unpack("<II", mu.mem_read(SITE_COUNT, 8))
-    assert site == (0xE51FF004, CAVE), [hex(x) for x in site]
+    assert site == (0xE51FF004, BODY), [hex(x) for x in site]
     site = struct.unpack("<II", mu.mem_read(SITE_MERGE, 8))
-    assert site == (0xE51FF004, CAVE + merge_off), [hex(x) for x in site]
+    assert site == (0xE51FF004, BODY + merge_off), [hex(x) for x in site]
     site = struct.unpack("<II", mu.mem_read(SITE_FOPEN, 8))
-    assert site == (0xE51FF004, CAVE + fopen_off), [hex(x) for x in site]
-    cave = bytes(mu.mem_read(CAVE, body_size))
-    body = bytes(mu.mem_read(BLOCK + body_off, body_size))
-    assert cave == body, "hook body not copied"
+    assert site == (0xE51FF004, BODY + fopen_off), [hex(x) for x in site]
+    copy = bytes(mu.mem_read(BODY, body_size))
+    src = bytes(mu.mem_read(BLOCK + HOOK_INSTALL_OFF + body_off, body_size))
+    assert copy == src, "hook body not copied into the block BSS"
 
-    slot = CAVE + slot_off
+    slot = BODY + slot_off
     slot_bytes_read = bytes(mu.mem_read(slot, slot_bytes))
     assert struct.unpack("<I", slot_bytes_read[:4])[0] == MAGIC
     assert slot_bytes_read[4:] == b"\0" * (slot_bytes - 4)
@@ -232,8 +258,8 @@ def main():
         mu.reg_write(UC_ARM_REG_R1, r1)
         mu.reg_write(UC_ARM_REG_SP, STACK)
         mu.reg_write(UC_ARM_REG_LR, STOP)
-        mu.reg_write(UC_ARM_REG_PC, CAVE + code_off)
-        mu.emu_start(CAVE + code_off, STOP, count=4_000_000)
+        mu.reg_write(UC_ARM_REG_PC, BODY + code_off)
+        mu.emu_start(BODY + code_off, STOP, count=4_000_000)
 
     def w(off, value):
         mu.mem_write(slot + off, struct.pack("<I", value))
@@ -241,24 +267,26 @@ def main():
     def r(off):
         return struct.unpack("<I", mu.mem_read(slot + off, 4))[0]
 
-    # Warm install: the sites already point at CAVE and the slot magic is ours,
-    # so the install must reuse the cave, clear the stale slot, and NOT call
-    # cave_alloc.  Make a second cave_alloc fail to prove that.
-    mu.mem_write(0xC0750100, struct.pack("<II", 0xE3A00000, 0xE12FFF1E))
+    # Warm install: count already points at BODY and the slot magic is ours, so
+    # the install must reuse the in-block body (no recopy, no relocation) and
+    # clear the stale slot.  Poisoning the file copy at body_start proves it: a
+    # recopy would replace BODY's first word with the sentinel.  A cave_alloc
+    # returning 0 proves the allocator is never used.
     w(S_STATE, 5)
     w(S_COUNT, 7)
-    mu.reg_write(UC_ARM_REG_R0, BLOCK)
-    mu.reg_write(UC_ARM_REG_R1, SVC)
-    mu.reg_write(UC_ARM_REG_R2, 0)
-    mu.reg_write(UC_ARM_REG_SP, STACK)
-    mu.reg_write(UC_ARM_REG_LR, STOP)
-    mu.reg_write(UC_ARM_REG_PC, BLOCK + install_off)
-    mu.emu_start(BLOCK + install_off, STOP, count=2_000_000)
-    assert mu.reg_read(UC_ARM_REG_R0) == CAVE, hex(mu.reg_read(UC_ARM_REG_R0))
+    first = struct.unpack("<I", mu.mem_read(BODY, 4))[0]
+    src0 = BLOCK + HOOK_INSTALL_OFF + body_off
+    mu.mem_write(src0, struct.pack("<I", 0x5A5A5A5A))
+    install()
+    assert mu.reg_read(UC_ARM_REG_R0) == BODY, hex(mu.reg_read(UC_ARM_REG_R0))
     assert r(S_STATE) == 0, r(S_STATE)
     assert r(S_COUNT) == 0, r(S_COUNT)
+    assert struct.unpack("<I", mu.mem_read(BODY, 4))[0] == first, (
+        "warm install recopied the body from the file"
+    )
+    assert struct.unpack("<I", mu.mem_read(src0, 4))[0] == 0x5A5A5A5A
     site = struct.unpack("<II", mu.mem_read(SITE_COUNT, 8))
-    assert site == (0xE51FF004, CAVE), [hex(x) for x in site]
+    assert site == (0xE51FF004, BODY), [hex(x) for x in site]
 
     # ---- count body: dimensions + a file pointer that must not be dereferenced
     job = bytearray(0x2000)
@@ -362,7 +390,7 @@ def main():
     assert r(S_TARGET_FP) == 300, r(S_TARGET_FP)
 
     print(
-        f"hook one-bin: cave install @+{body_off:#x}, body {body_size} B, "
+        f"hook one-bin: in-block install @+{body_off:#x}, body {body_size} B, "
         f"slot @+{slot_off:#x}, count/ring, entry/copy/average/message"
     )
 

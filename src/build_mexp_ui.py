@@ -6,7 +6,7 @@
 The page is a copy of the fpSup home page structure (title row + five slots,
 paged) with its variables renamed MX_ so it cannot collide with FPSUP.BIN.
 The C sup installs it with fpsup_ui and fills the slots.  build.py appends this
-pack to the combined sup, so the default output is the v0.8.0 UI pack that the
+pack to the combined sup, so the default output is the v0.8.1 UI pack that the
 single-BIN build consumes.
 """
 
@@ -54,7 +54,7 @@ TEXTS = list(B.HOME_TEXTS) + [
     "Developing",
     "Done",
     "Error",
-    "v0.8.0",
+    "v0.8.1",
     "1 / 2",
     "2 / 2",
     PAGE,  # the name fpui_open() gets from this page's text table
@@ -524,7 +524,7 @@ def main():
     ap.add_argument(
         "--out",
         type=pathlib.Path,
-        default=HERE / "out" / "MultiExposure_v0.8.0_UI.BIN",
+        default=HERE / "out" / "MultiExposure_v0.8.1_UI.BIN",
     )
     a = ap.parse_args()
 

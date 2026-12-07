@@ -3,17 +3,18 @@
 
     python3 build.py [--fp-sup /path/to/fpSup] [--out FILE] [--no-embed]
 
-Writes `out/MultiExposure_v0.8.0.BIN` by default; the end user needs that one
-file.  `--no-embed` writes `out/MultiExposure_v0.8.0_split.BIN`, the old split
+Writes `out/MultiExposure_v0.8.1.BIN` by default; the end user needs that one
+file.  `--no-embed` writes `out/MultiExposure_v0.8.1_split.BIN`, the old split
 layout whose UI pack is still read from \\fpSup\\UI\\... .
 
 One file: the C UI/config body is the FSB4 entry (Thumb); the resident ARM hook
 install entry is placed at combined file offset 0x4000 and called by sup_entry.
 The FT4S page pack produced by build_mexp_ui.py follows the hook, aligned to a
 64-byte cache line, and the loader's cached block is its backing store.  The
-hook body and its 0x180-byte slot are resident in the same loaded block; no
-second .BIN, no cave_alloc and no copy.  The BSS for struct me_state follows
-the whole file.
+hook body and its 0x180-byte slot are copied into the same loaded block's BSS
+at block + align8(file_len) + HOOK_BSS_OFF; no second .BIN and no cave_alloc.
+The C state (struct me_state) occupies the first HOOK_BSS_OFF bytes of that
+BSS, so its size is capped at HOOK_BSS_OFF.
 
 The C is compiled twice: pass 1 without out/mexp_build.h (pack size 0) to learn
 the hook's file length, then pass 2 with the generated offset/size so the
@@ -27,7 +28,6 @@ decompressed Ver.5.02 image there if it is missing).
 
 import argparse
 import pathlib
-import re
 import shutil
 import struct
 import sys
@@ -39,6 +39,7 @@ IMAGE = pathlib.Path("/tmp/opencode/fp-research/MAIN_c0000000.bin")
 HOOK_INSTALL_OFF = 0x4000
 SLOT_OFF = 0xDA0
 SLOT_BYTES = 0x180
+HOOK_BSS_OFF = 0x1000
 BSS = 0x2000
 
 PACK_MAGIC = 0x53345446  # "FT4S"
@@ -93,9 +94,9 @@ def main():
         HERE
         / "out"
         / (
-            "MultiExposure_v0.8.0_split.BIN"
+            "MultiExposure_v0.8.1_split.BIN"
             if a.no_embed
-            else "MultiExposure_v0.8.0.BIN"
+            else "MultiExposure_v0.8.1.BIN"
         )
     )
 
@@ -139,22 +140,13 @@ def main():
         return blob[48:file_len], entry
 
     # Assemble the resident ARM hook once.  The install entry copies
-    # body_start..body_end into the loader cave; the slot lives in the cave,
-    # not the file.
+    # body_start..body_end into the block's BSS at HOOK_BSS_OFF and keeps the
+    # slot at body + SLOT_OFF.
     hook_blob = armasm.assemble(hook_src, [])
     syms = armasm.symbols(hook_src, [])
     body_off = syms["body_start"]
     body_end = syms["body_end"]
     body_size = body_end - body_off
-    slot_end = SLOT_OFF + SLOT_BYTES
-    cave_alloc = int(
-        re.search(
-            r"^\.equ\s+CAVE_ALLOC,\s*([0-9A-Fa-fx]+)",
-            hook_src.read_text(),
-            re.M,
-        ).group(1),
-        0,
-    )
 
     if body_off <= 0:
         raise SystemExit("hook body_start is not after the install entry")
@@ -162,8 +154,11 @@ def main():
         raise SystemExit(f"hook install {body_off:#x} too large for ADR range")
     if body_size > SLOT_OFF - 0x20:
         raise SystemExit(f"hook body {body_size:#x} exceeds {SLOT_OFF - 0x20:#x}")
-    if slot_end != cave_alloc:
-        raise SystemExit(f"slot end {slot_end:#x} != cave alloc {cave_alloc:#x}")
+    if HOOK_BSS_OFF + SLOT_OFF + SLOT_BYTES > BSS:
+        raise SystemExit(
+            f"hook body+slot ends {HOOK_BSS_OFF + SLOT_OFF + SLOT_BYTES:#x} "
+            f"past BSS {BSS:#x}"
+        )
     if len(hook_blob) < body_off + body_size:
         raise SystemExit(
             f"hook blob {len(hook_blob):#x} does not include body end "
@@ -214,7 +209,7 @@ def main():
         )
         return
 
-    pack_path = HERE / "out" / "MultiExposure_v0.8.0_UI.BIN"
+    pack_path = HERE / "out" / "MultiExposure_v0.8.1_UI.BIN"
     pack = load_pack(pack_path)
 
     # Pass 1: no generated header, so the compiled pack offset/size are zero.

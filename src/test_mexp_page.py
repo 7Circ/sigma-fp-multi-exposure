@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Offline test for the Multi Exposure v0.8.0 submenu under the fake v4 UI.
+"""Offline test for the Multi Exposure v0.8.1 submenu under the fake v4 UI.
 
 Boots the real loader with UI, the real FPSUP.BIN/SUPMGR.BIN, the combined
 one-bin sup and the three-page FT_MEXP/FT_MEPS/FT_MEBL pack embedded in it.
 Covers the multi-select picker (FP names from the count hook's ring, "*"
 checkmarks, "N selected", OK toggles without leaving), the empty-picker MENU
 anchor, the Blend jump row and its FT_MEBL picker (Add/Average/Brightest/
-Darkest, MB_Key 1..4, auto-return), the Merge guard/slot writes (v0.8.0 slot
+Darkest, MB_Key 1..4, auto-return), the Merge guard/slot writes (v0.8.1 slot
 table), Developing k/N from merge_total, Reset, the hidden page-2 slots, and
 the page-geometry/bindings regression.
 
@@ -19,7 +19,7 @@ one-bin sup: the C entry calls the in-place ARM install, which publishes MHF2
 with the resident hook-body pointer.  The fake firmware maps the stock site
 prologues so the install can patch them, and the slot is read at body + 0xDA0.
 
-v0.8.0 packs the FT4S page data inside the same FSB4 file and installs it from
+v0.8.1 packs the FT4S page data inside the same FSB4 file and installs it from
 the loader block before falling back to fpui_read.  The fake loader map below
 deliberately has NO UI file, so the page tests only pass when the embedded
 install runs; the combined-layout assertions pin the pack offset/size and the
@@ -47,8 +47,8 @@ import test_v4 as T  # noqa: E402
 from unicorn.arm_const import UC_ARM_REG_LR, UC_ARM_REG_PC, UC_ARM_REG_R0  # noqa: E402
 
 SRC = HERE / "src" / "multiexp.c"
-PAGE = HERE / "out" / "MultiExposure_v0.8.0_UI.BIN"
-SUP_NAME = "MultiExposure_v0.8.0.BIN"
+PAGE = HERE / "out" / "MultiExposure_v0.8.1_UI.BIN"
+SUP_NAME = "MultiExposure_v0.8.1.BIN"
 SUP_PATH = "\\fpSup\\" + SUP_NAME
 PAGE_PATH = "\\fpSup\\UI\\" + SUP_NAME  # kept for the C's fallback; NOT in files
 
@@ -594,7 +594,7 @@ def main():
     assert cam.vars["MX_Visible0"][1] == 0
     assert cam.vars["MX_Visible1"][1] == 1
     assert cam.vars["MX_Title"][1] == 1
-    assert cam.vars["MX_Version"][1] == "v0.8.0", cam.vars["MX_Version"]
+    assert cam.vars["MX_Version"][1] == "v0.8.1", cam.vars["MX_Version"]
     assert cam.vars["MX_PageText"][1] == "1 / 2"
     assert cam.vars["MX_TabVisible1"][1] == 1
     assert cam.vars["MX_TabVisible2"][1] == 1
@@ -787,7 +787,7 @@ def main():
     assert slot_read(SLOT_SEL_COUNT) == 4
     assert cam.vars["MX_A5"][1] == "Developing 0/4", cam.vars["MX_A5"]
 
-    # 4 selected Add -> armed: the whole v0.8.0 request table.
+    # 4 selected Add -> armed: the whole v0.8.1 request table.
     reset()
     page(1)
     blend(0)  # Add
@@ -1051,7 +1051,7 @@ def main():
     refresh_status()
 
     print(
-        "mexp v0.8.0 pages: embedded pack, FT_MEPS multiselect from ring "
+        "mexp v0.8.1 pages: embedded pack, FT_MEPS multiselect from ring "
         "(FP names/*/N selected/"
         "no return, MS_A bindings), empty-picker MENU anchor, guards, slot "
         "table, Developing k/N, FT_MEBL blend picker (Add/Average/Brightest/"

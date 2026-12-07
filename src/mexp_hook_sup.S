@@ -1,5 +1,5 @@
 /*
- * mexp_hook_sup.S - resident Multi Exposure hook, three sites (MHF2).
+ * mexp_hook_sup.S - Multi Exposure v0.8.1 resident hook, three sites (MHF2).
  *
  * Site 1  0xC037D8F0  count body
  *   counts one 6064x4042 still-JPEG save with a file object while the slot is
@@ -34,7 +34,7 @@
  *   entry for the current capture.  Mode 1 (read) opens are ignored.  It
  *   resumes the stock function at 0xC0365FC0.
  *
- * Slot cave+0xDA0 (MHF2, 0x180 bytes):
+ * Slot body+0xDA0 (MHF2, 0x180 bytes):
  *   +0x00 magic  0x3246484D  +0x04 capture count  +0x08 merge count
  *   +0x0C state (1 armed, 2 merging, 3 done, 4 error, 5 wait entry)
  *   +0x10 frames             +0x14 blend (0 add, 1 average, 2 brightest, 3 darkest)
@@ -51,9 +51,11 @@
  *   +0xA0 retries  +0xA4 last fp  +0xA8 entry done  +0xAC consumed mask
  *   +0xBC playback message (0xBC mutable bytes)
  *
- * The entry checks all three stock sites, allocates one cave for the whole
- * body, copies it, patches all three sites to cave + body offset, and provides
- * "MHF2".
+ * The entry checks all three stock sites, copies the body into this same loaded
+ * block's BSS at block + align8(file_len) + HOOK_BSS_OFF, patches all three
+ * sites to body + body offset, and provides "MHF2".  There is no cave_alloc and
+ * no second .BIN: the loader's cached block is the body's backing store, and the
+ * C struct me_state occupies the first HOOK_BSS_OFF bytes of that BSS.
  */
 .syntax unified
 .arm
@@ -63,7 +65,7 @@
 .equ SITE_MERGE, 0xC0427854
 .equ SITE_FOPEN, 0xC0365FB0
 .equ SLOT_OFF,   0xDA0
-.equ CAVE_ALLOC, 0xF20
+.equ HOOK_BSS_OFF, 0x1000
 .equ SLOT_WORDS, 0x60
 .equ MAGIC,      0x3246484D
 .equ PROVIDE_ID, 0x3246484D
@@ -142,104 +144,113 @@
 /* --------------------------------------------------------------- entry */
 /* Combined-file install entry (ARM, at combined offset 0x4000).  The C
  * sup_entry calls this before any MHF2 lookup.  The hook body source is
- * resident in this FSB4 file, but the executing body and slot are copied to
- * a loader cave exactly like the camera-verified v0.6 one-bin hook.  The cave (not
- * the sup block) survives a warm boot, which matters because the loader uses
- * the fopen site before any sup entry runs.  The entry:
- *   - cold: validates the stock sites, cave_alloc(0xF20), copies body;
- *   - warm: reuses a cave whose slot magic is ours (or replaces it);
- *   - zeroes the cave slot, writes MHF2;
- *   - patches count/merge/fopen to cave+offset;
+ * resident in this FSB4 file; it is copied into this same loaded block's BSS,
+ * at block + align8(file_len) + HOOK_BSS_OFF, and the 0x180-byte slot follows
+ * at body + SLOT_OFF.  No cave_alloc and no second .BIN: the loader's cached
+ * block is the backing store, so the body and slot live exactly as long as the
+ * sup does.  Expecting the body inside this block's own BSS (rather than the
+ * loader cave) also makes the warm path self-consistent: a block loaded at a
+ * new address simply gets its own body.  The entry:
+ *   - computes the expected body for THIS block from its file_len;
+ *   - cold: validates the stock sites, copies body_start..body_end to the body;
+ *   - warm: if count already points at this block's body and the slot magic is
+ *     ours, reuse it; otherwise copy and repatch (never dereference a foreign
+ *     site target);
+ *   - zeroes the body's slot, writes MHF2;
+ *   - patches count/merge/fopen to body+offset with 0xE51FF004;
  *   - flushes the I-cache;
- *   - provides MHF2 -> cave and returns the cave pointer.
- * Returns 0 without patching if a site is neither stock nor ours. */
+ *   - provides MHF2 -> body and returns the body pointer.
+ * Returns 0 without patching if a stock site is neither stock nor ours. */
 .global hook_install
 hook_install:
     push    {r4-r11, lr}
     mov     r6, r1                  @ svc
+    mov     r11, r0                 @ block (kept across the body copy)
+
+    @ expected body for this block: block + align8(file_len) + HOOK_BSS_OFF
+    ldr     r7, [r11, #8]           @ file_len
+    add     r7, r7, #7
+    bic     r7, r7, #7              @ align8(file_len)
+    LDA     r3, HOOK_BSS_OFF
+    add     r7, r7, r3
+    add     r7, r11, r7             @ r7 = expected body (never a cave)
 
     @ cold or warm?
     LDA     r4, SITE_COUNT
     ldr     r5, [r4]
-    LDA     r7, 0xE51FF004
-    cmp     r5, r7
+    LDA     r8, 0xE51FF004
+    cmp     r5, r8
     bne     try_cold
 
-    @ already patched: cave = [site+4] - COUNT_OFF; accept only our slot
-    ldr     r7, [r4, #4]
-    LDA     r3, COUNT_OFF
-    sub     r7, r7, r3
-    LDA     r3, SLOT_OFF
-    add     r3, r7, r3
-    ldr     r5, [r3]                @ slot magic
-    LDA     r3, MAGIC
-    cmp     r5, r3
+    @ already patched: accept only if count points at THIS block's body and its
+    @ slot magic is ours.  Compare, never dereference the site target.
+    ldr     r5, [r4, #4]
+    LDA     r8, COUNT_OFF
+    add     r8, r7, r8
+    cmp     r5, r8
+    bne     install_new             @ patched to another body: recopy to ours
+    LDA     r8, SLOT_OFF
+    add     r8, r7, r8
+    ldr     r5, [r8]                @ slot magic at OUR body
+    LDA     r8, MAGIC
+    cmp     r5, r8
     beq     warm_install
-    b       install_new             @ patched but not our cave: replace
+    b       install_new             @ body present but slot wrong: recopy
 
 try_cold:
     @ stock count prologue
     ldr     r5, [r4]
-    LDA     r7, 0xE92D4170
-    cmp     r5, r7
+    LDA     r8, 0xE92D4170
+    cmp     r5, r8
     bne     install_fail
     ldr     r5, [r4, #4]
-    LDA     r7, 0xE24DD010
-    cmp     r5, r7
+    LDA     r8, 0xE24DD010
+    cmp     r5, r8
     bne     install_fail
     @ stock merge prologue
     LDA     r4, SITE_MERGE
     ldr     r5, [r4]
-    LDA     r7, 0xE59D1044
-    cmp     r5, r7
+    LDA     r8, 0xE59D1044
+    cmp     r5, r8
     bne     install_fail
     ldr     r5, [r4, #4]
-    LDA     r7, 0xE3510000
-    cmp     r5, r7
+    LDA     r8, 0xE3510000
+    cmp     r5, r8
     bne     install_fail
     @ stock file-open prologue
     LDA     r4, SITE_FOPEN
     ldr     r5, [r4]
-    LDA     r7, 0xE92D4070
-    cmp     r5, r7
+    LDA     r8, 0xE92D4070
+    cmp     r5, r8
     bne     install_fail
     ldr     r5, [r4, #4]
-    LDA     r7, 0xE1A04000
-    cmp     r5, r7
+    LDA     r8, 0xE1A04000
+    cmp     r5, r8
     bne     install_fail
     ldr     r5, [r4, #8]
-    LDA     r7, 0xE1A05001
-    cmp     r5, r7
+    LDA     r8, 0xE1A05001
+    cmp     r5, r8
     bne     install_fail
     ldr     r5, [r4, #12]
-    LDA     r7, 0xE1A06002
-    cmp     r5, r7
+    LDA     r8, 0xE1A06002
+    cmp     r5, r8
     bne     install_fail
     b       install_new
 
 install_new:
-    @ cave = svc->cave_alloc(svc, CAVE_ALLOC)
-    mov     r0, r6
-    LDA     r1, CAVE_ALLOC
-    ldr     r12, [r6, #20]
-    blx     r12
-    cmp     r0, #0
-    beq     install_fail
-    mov     r7, r0                  @ cave
-
-    @ copy the body source from this file to the cave
+    @ copy the body source from this file into this block's BSS
     adr     r8, body_start
     mov     r9, r7
     LDA     r10, BODY_SIZE
 copy:
-    ldr     r11, [r8], #4
-    str     r11, [r9], #4
+    ldr     r5, [r8], #4
+    str     r5, [r9], #4
     subs    r10, r10, #4
     bne     copy
     b       warm_install            @ shared slot/patch/provide path
 
 warm_install:
-    @ zero the cave slot and write the warm signature
+    @ zero the body's slot and write the warm signature
     LDA     r4, SLOT_OFF
     add     r4, r7, r4
     mov     r5, #0
@@ -252,7 +263,7 @@ zero_slot:
     LDA     r5, MAGIC
     str     r5, [r4]
 
-    @ patch all three sites to cave+offset with IRQ/FIQ masked
+    @ patch all three sites to body+offset with IRQ/FIQ masked
     mrs     r8, cpsr
     orr     r9, r8, #0xC0
     msr     cpsr_c, r9
@@ -279,7 +290,7 @@ zero_slot:
     LDA     r12, F_FLUSH
     blx     r12
 
-    @ publish MHF2 -> cave and return the cave pointer
+    @ publish MHF2 -> body and return the body pointer
     mov     r0, r6
     LDA     r1, PROVIDE_ID
     mov     r2, r7

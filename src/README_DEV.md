@@ -1,9 +1,20 @@
 # Multi Exposure for SIGMA fp
 
-## v0.8.0 one-BIN (current, 2026-12-05)
+## v0.8.1 one-BIN (current, 2026-12-07)
+
+v0.8.1 fixes the resident hook install. v0.8.0 called the loader's shared
+`cave_alloc(0xF20)`; with the full fpSup sup set loaded, the cave arena was
+already nearly exhausted, so the allocation returned 0 and the hook never
+installed (the UI worked but capture/merge did not). v0.8.1 copies the hook
+body into the sup's **own loader block BSS** at
+`block + align8(file_len) + 0x1000`, with the slot at `body + 0xDA0`: no
+`cave_alloc`, no second BIN. Camera-verified **2026-12-07** with the full sup
+set plus USB-Shell: the three sites patched, `hook_present=1`, Multi Exposure
+On, two full-res JPEGs counted, Select listed the FP frames, and a merge
+produced a merged image visible after reboot.
 
 One FSB4 file is the whole end-user product:
-`out/MultiExposure_v0.8.0.BIN`.  It carries the C UI/config body, the resident
+`out/MultiExposure_v0.8.1.BIN`.  It carries the C UI/config body, the resident
 ARM hook, and the FT4S page pack in one loaded block.  There is no separate
 UI pack to copy.
 
@@ -15,10 +26,10 @@ The C `sup_entry()` installs the pack from `block + 0x4F00` through
 `fpui_install()`.  The loader's cached block is the pack's backing store, so
 there is no copy.  If the embedded install fails, the C falls back to
 `fpui_read()` on `\fpSup\UI\<sup basename>.BIN`.  The split build
-(`out/MultiExposure_v0.8.0_split.BIN`, 20,164 bytes) has no pack and always
+(`out/MultiExposure_v0.8.1_split.BIN`, 20,164 bytes) has no pack and always
 takes that file path.
 
-`out/MultiExposure_v0.8.0_UI.BIN` (221,940 bytes) is internal/test only; it is
+`out/MultiExposure_v0.8.1_UI.BIN` (221,940 bytes) is internal/test only; it is
 embedded by `build.py` and is not distributed.  The release provides only the
 sup BIN and optional source; the fpSup loader/menu/card environment is a
 prerequisite and is not bundled.
@@ -61,41 +72,55 @@ playback again to scan the card and view the merged file.  The merged file is
 the newest file on the card and is normally at the **END** of the playback
 list.  Merged files do **not** advance the camera's capture counter.
 
-**Critical upgrade note:** before installing v0.8.0, remove **all** older Multi
-Exposure sups and their UI packs:
+**Critical upgrade note:** v0.8.1 must be the only Multi Exposure sup. Before
+installing it, remove **all** older Multi Exposure sups and their UI packs:
 
+- v0.8.0: `\fpSup\MultiExposure_v0.8.0.BIN` (no separate UI file)
 - v0.7: `\fpSup\MultiExposure_v0.7.BIN`, `\fpSup\UI\MultiExposure_v0.7.BIN`
 - v0.6: `\fpSup\MultiExposure_v0.6.BIN`, `\fpSup\UI\MultiExposure_v0.6.BIN`
 - v0.5: `\fpSup\MultiExposure_v0.5.BIN`, `\fpSup\UI\MultiExposure_v0.5.BIN`
 
-The loader loads `\fpSup\*.BIN` in name order.  If an older sup loads first,
-it patches the three sites and v0.8's warm install reuses the older cave/body;
-the old behavior persists (for v0.6 this made Darkest behave as Add).  v0.8
+The loader loads `\fpSup\*.BIN` in name order.  If an older sup loads first, it
+patches the three sites and v0.8.1's warm install reuses the older body; the
+old behavior persists (for v0.6 this made Darkest behave as Add).  v0.8.1
 must be the only Multi Exposure sup.  Remove stale `\fpSup\UI\MultiExposure_*`
-packs as well.  v0.7.0 is a historical release; the v0.5 restore point is
-untouched.
+packs as well.  v0.8.0/v0.7.0 are historical releases; the v0.5 restore point
+is untouched.
 
 Current artifacts:
 
-- `out/MultiExposure_v0.8.0.BIN` — 242168 bytes, SHA-256
-  `11eaa32422942d9f99258fd46096534d1ea8ccdc5f0b487f80e213fb0107018f`
+- `out/MultiExposure_v0.8.1.BIN` — 242168 bytes, SHA-256
+  `ca18fed9fa08519213dc43d4f3c8ba0362fdc9a3bba074a4aa536ae7d9a4ad74`
   (one-BIN product: C + hook + embedded FT4S pack)
-- `out/MultiExposure_v0.8.0_UI.BIN` — 221940 bytes, SHA-256
-  `6eaebf333450b1e86b61f0f38b547a07bf24191eb2ae1744edb18a5401a1fcf9`
+- `out/MultiExposure_v0.8.1_UI.BIN` — 221940 bytes, SHA-256
+  `ee7074a11f6b91502d1c2102fc3e4eaa11c390f11e3db5ef40b632da1a995b21`
   (internal/test FT4S pack; embedded, not shipped)
-- `out/MultiExposure_v0.8.0_split.BIN` — 20164 bytes, SHA-256
-  `60f08981eff7695661addabfe318698b9812d935eb3d9f91b886b16530937f1c`
+- `out/MultiExposure_v0.8.1_split.BIN` — 20164 bytes, SHA-256
+  `7fe46cbcb8c842a9a49ae301e12eaa86eb7b0124e6dacfa85603e0a2e8b5db06`
   (emergency split fallback; no pack, reads `\fpSup\UI\...`)
 
-**v0.8.0 was camera-verified on 2026-12-05.**  The one-BIN loaded from the sup
-block (`block 0xC504F780`, `file_len 0x3B1F8`, `block 0x3D200`, FT4S at
-`+0x4F00`, `ME_MAGIC` read back), with **no UI file on the card**.  The page
-showed **v0.8.0**; Blend opened the four-row FT_MEBL page; Darkest was selected
-and auto-returned.  A 2-frame Darkest merge produced Status **Merged** and
-footer **Saved FP000003.JPG** (FP000001/2 already existed), with the expected
-darker result, visible after reboot at the end of the playback list.  Offline
-tests remain 21/21, including the page test with no UI file.  v0.7.0 is a
-historical release; the v0.5 merge core was camera-verified on 2026-12-04.
+**v0.8.1 was camera-verified on 2026-12-07.**  The one-BIN loaded with the
+**full sup set plus USB-Shell** (the configuration that exhausted the v0.8.0
+shared cave).  The three stock sites were patched and `me_state` reported
+`hook_present=1`; the page build carries **v0.8.1**, Multi Exposure was On, two
+full-resolution JPEGs (`6000x4000` last frame) were counted, **Select** listed
+the FP frames, and a merge produced a merged image that was visible after
+reboot.  The hook body/slot now live in the sup's own block BSS, so the install
+no longer competes for loader cave space.
+
+Offline coverage in this tree: hook install/copy/slot, count ring, merge
+machine, and `.text` alignment tests pass. The page test needs the Ver.5.02
+firmware image and the fpSup loader-v4/uishare tooling checkout, so it was not
+run in this build environment.
+
+## v0.8.0 one-BIN (history, 2026-12-05)
+
+v0.8.0 was the first single-BIN release. It was camera-verified on 2026-12-05
+with a minimal card (`block 0xC504F780`, `file_len 0x3B1F8`, `block 0x3D200`,
+FT4S at `+0x4F00`, no UI file on the card). Its install copied the hook into a
+loader cave (`cave_alloc(0xF20)`); with the full sup set the shared cave was
+already occupied, so the install failed on the camera. v0.8.1 supersedes it.
+SHA-256 of the v0.8.0 BIN: `11eaa32422942d9f99258fd46096534d1ea8ccdc5f0b487f80e213fb0107018f`.
 
 ## v0.2.3 test build (2026-12-02)
 
@@ -245,7 +270,7 @@ test_rawblend.py               host DNG round-trip checks
 
 ## Install
 
-> Historical v0.2.2 notes. The v0.8.0 release provides only the sup BIN and
+> Historical v0.2.2 notes. The v0.8.1 release provides only the sup BIN and
 > optional source. The fpSup loader/menu/card environment is a prerequisite
 > from the fpSup project and is not bundled here.
 

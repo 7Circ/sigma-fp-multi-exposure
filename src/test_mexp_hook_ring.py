@@ -191,7 +191,8 @@ def fopen_case(m, path, mode=7, count=1, state=1):
 def test_fopen():
     m = Machine([f"SIZE=0x{SIZE:X}", f"COPYBLK=0x{SIZE // 32:X}"])
     assert equ("SLOT_OFF") == 0xDA0
-    assert equ("CAVE_ALLOC") == 0xF20
+    assert equ("HOOK_BSS_OFF") == 0x1000
+    assert equ("HOOK_BSS_OFF") + equ("SLOT_OFF") + equ("SLOT_WORDS") * 4 <= 0x2000
     assert m.body_size <= 0xD80
     assert m.syms["fopen_start"] < m.syms["body_end"]
 
@@ -258,10 +259,10 @@ def main():
     slot_off = equ("SLOT_OFF")
     assert slot_off == 0xDA0, hex(slot_off)
     assert equ("SLOT_WORDS") == 0x60
-    assert equ("CAVE_ALLOC") == 0xF20
+    assert equ("HOOK_BSS_OFF") == 0x1000
     assert equ("S_MSG") == 0xBC
     assert body_size <= slot_off - 0x20 == 0xD80, hex(body_size)
-    assert slot_off + equ("SLOT_WORDS") * 4 == equ("CAVE_ALLOC")
+    assert equ("HOOK_BSS_OFF") + slot_off + equ("SLOT_WORDS") * 4 <= 0x2000
 
     test_ring_product()
     test_fopen()

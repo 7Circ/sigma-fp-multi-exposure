@@ -306,13 +306,13 @@ def test_layout():
     body_size = syms["body_end"] - syms["body_start"]
     assert equ("SLOT_OFF") == 0xDA0, hex(equ("SLOT_OFF"))
     assert equ("SLOT_WORDS") == 0x60
-    assert equ("CAVE_ALLOC") == 0xF20
+    assert equ("HOOK_BSS_OFF") == 0x1000
     assert equ("S_MSG") == 0xBC
     assert equ("S_BLEND") == 0x14
     assert equ("S_SEL_COUNT") == 0x70
     assert equ("S_SEL_FP") == 0x74
     assert body_size <= 0xD80, hex(body_size)
-    assert equ("SLOT_OFF") + equ("SLOT_WORDS") * 4 == equ("CAVE_ALLOC")
+    assert equ("HOOK_BSS_OFF") + equ("SLOT_OFF") + equ("SLOT_WORDS") * 4 <= 0x2000
     assert "msg_next" not in syms
     assert "pb_resolve" not in syms
     assert equ("S_MSG") % 4 == 0

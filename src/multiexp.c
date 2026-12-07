@@ -1,5 +1,5 @@
 /*
- * Multi Exposure, v0.8.0: one fpSup jump row + a multi-page submenu, and one
+ * Multi Exposure, v0.8.1: one fpSup jump row + a multi-page submenu, and one
  * combined FSB4 file with the resident capture/merge hook and its UI pack.
  *
  * The fpSup page gets one "Multi Exposure" SL_ROW_JUMP row.  Its open()
@@ -261,8 +261,11 @@ ME_ALIGNED4(title);
 ME_ALIGNED4(status_text);
 ME_ALIGNED4(guide_text);
 ME_ALIGNED4(uipath);
-_Static_assert(sizeof(struct me_state) <= 0x2000,
-               "me_state no longer fits the build's 0x2000 BSS");
+/* The hook body is copied to block + align8(file_len) + 0x1000 (HOOK_BSS_OFF);
+ * this struct starts at block + align8(file_len), so it must stay below that
+ * boundary or the copy would overwrite the C state. */
+_Static_assert(sizeof(struct me_state) <= 0x1000,
+               "me_state must fit the 0x1000 window before the hook body");
 _Static_assert(sizeof(struct me_state) % 4 == 0,
                "me_state must stay word-sized");
 
@@ -572,6 +575,14 @@ static void slot_zero_request(volatile uint32_t *p)
 static void slot_config(struct me_state *st)
 {
     volatile uint32_t *p;
+
+    /* The hook_install path always re-zeroes the slot's request/result fields,
+     * so a boot or warm re-entry must drop the capture window and selection
+     * with it: otherwise the UI would show stale captures over an empty ring. */
+    st->captured = 0;
+    st->cap_n = 0;
+    st->cap_base = 0;
+    selection_clear(st);
 
     st->merge_count = 0;
     st->merge_state = st->enabled ? ME_HOOK_ARMED : ME_HOOK_IDLE;
@@ -1560,6 +1571,10 @@ int sup_entry(void *block, const struct sl_svc *svc, const char *path)
     st->page = 0;
     st->hook_ptr = mexp_install_hook(block, svc);
     st->hook_present = st->hook_ptr != 0;
+    /* The install re-zeroes the slot on every boot.  Re-sync it to the
+     * persisted On/Off choice so a warm re-entry does not show On over an idle
+     * slot, and drop the capture window/selection the slot no longer holds. */
+    slot_config(st);
 
     st->jump.kind = SL_ROW_JUMP;
     st->jump.n_choices = 0;

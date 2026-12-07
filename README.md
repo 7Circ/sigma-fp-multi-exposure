@@ -5,12 +5,21 @@
 </p>
 <p align="center"><a href="https://buymeacoffee.com/nocrustflavor">buymeacoffee.com/nocrustflavor</a></p>
 
-# Multi Exposure for SIGMA fp — v0.8.0 (one BIN)
+# Multi Exposure for SIGMA fp — v0.8.1 (one BIN)
 
 All-in-camera multi-exposure merging for the **SIGMA fp**: take 2–4 stills,
 pick frames on the camera, choose **Add / Average / Brightest / Darkest**, press
 **Play** once, and the camera blends them in RAM and writes a new JPEG. No PC
 merge, no flash writes, no settings/PROM changes.
+
+> **v0.8.1 release note (2026-12-07):** fixes the resident hook install failing
+> when other fpSup modules consume the shared loader cave. v0.8.1 copies the
+> hook into the sup's **own block BSS** instead of calling `cave_alloc`, so it
+> installs alongside the full sup set. Camera-verified with the full sup set
+> plus USB-Shell: sites patched, `hook_present=1`, captures counted, Select
+> listed the frames, and merge wrote a merged image. **Remove
+> `\fpSup\MultiExposure_v0.8.0.BIN` before installing v0.8.1** — only one
+> Multi Exposure sup may load.
 
 > **Firmware warning:** SIGMA fp **Ver.5.02 only**. This is for the **fp**, not
 > the **fp L**. It is an unofficial community tool, not affiliated with or
@@ -18,11 +27,11 @@ merge, no flash writes, no settings/PROM changes.
 
 ## Quick start — one BIN
 
-**This is the first public release.**
+**This is the v0.8.1 release.**
 
 Latest release: <https://github.com/7Circ/sigma-fp-multi-exposure/releases/latest>
 
-1. Download [`MultiExposure_v0.8.0.BIN`](bin/MultiExposure_v0.8.0.BIN).
+1. Download [`MultiExposure_v0.8.1.BIN`](bin/MultiExposure_v0.8.1.BIN).
 2. Add it with the fpSup card composer (**Add a .BIN**), or copy it to
    `\fpSup\` on an existing fpSup Loader v4 card.
 3. Insert the card and boot with **USB unplugged**.
@@ -40,17 +49,17 @@ There is **no UI-copy step**. The FT4S page pack is embedded in the FSB4 sup.
 
 ## Using the fpSup card composer
 
-`MultiExposure_v0.8.0.BIN` is one combined **FSB4** sup:
+`MultiExposure_v0.8.1.BIN` is one combined **FSB4** sup:
 
 - C UI/config body;
 - resident capture/merge hook;
 - embedded **FT4S** page pack.
 
-Use **Add a .BIN** in the composer with `MultiExposure_v0.8.0.BIN`. The
+Use **Add a .BIN** in the composer with `MultiExposure_v0.8.1.BIN`. The
 composer accepts it directly. There is no separate UI file to add or rename.
 
 1. Open <https://ijigen.github.io/fpSup/tools/card-composer/>.
-2. Use **Add a .BIN** and select `MultiExposure_v0.8.0.BIN`.
+2. Use **Add a .BIN** and select `MultiExposure_v0.8.1.BIN`.
 3. Download the generated card from the composer and copy its contents to your
    fpSup card.
 4. Boot with the card inserted and USB unplugged.
@@ -62,9 +71,9 @@ that project. This repository distributes only the sup BIN.
 
 The only file this project installs is:
 
-- `\fpSup\MultiExposure_v0.8.0.BIN`
+- `\fpSup\MultiExposure_v0.8.1.BIN`
 
-There is **no** `\fpSup\UI\MultiExposure_v0.8.0.BIN` to copy.
+There is **no** `\fpSup\UI\MultiExposure_v0.8.1.BIN` to copy.
 
 The page pack is at file offset `0x4F00` inside the sup. The C installs it from
 the loader's cached block. If the embedded install ever fails, the C falls back
@@ -110,22 +119,22 @@ one Multi Exposure sup can load.
 
 | Download / file | Size / type | Notes |
 |---|---:|---|
-| [`bin/MultiExposure_v0.8.0.BIN`](bin/MultiExposure_v0.8.0.BIN) | 242,168 B | one-BIN product |
+| [`bin/MultiExposure_v0.8.1.BIN`](bin/MultiExposure_v0.8.1.BIN) | 242,168 B | one-BIN product |
 | [`SHA256SUMS`](SHA256SUMS) | 95 B | the one BIN hash |
 | [`src/`](src/) | optional | project source in this repository |
 
 Exact BIN SHA-256:
 
 ```text
-11eaa32422942d9f99258fd46096534d1ea8ccdc5f0b487f80e213fb0107018f  MultiExposure_v0.8.0.BIN
+ca18fed9fa08519213dc43d4f3c8ba0362fdc9a3bba074a4aa536ae7d9a4ad74  MultiExposure_v0.8.1.BIN
 ```
 
-The internal build/test pack is `MultiExposure_v0.8.0_UI.BIN` (221,940 B,
-SHA-256 `6eaebf333450b1e86b61f0f38b547a07bf24191eb2ae1744edb18a5401a1fcf9`).
+The internal build/test pack is `MultiExposure_v0.8.1_UI.BIN` (221,940 B,
+SHA-256 `ee7074a11f6b91502d1c2102fc3e4eaa11c390f11e3db5ef40b632da1a995b21`).
 It is embedded by the build and is **not** distributed: it is not in `bin/`
 and not listed in `SHA256SUMS`.
 
-`SHA256SUMS` covers only `bin/MultiExposure_v0.8.0.BIN`. No other files are
+`SHA256SUMS` covers only `bin/MultiExposure_v0.8.1.BIN`. No other files are
 shipped.
 
 ## How it works / research
@@ -140,10 +149,10 @@ inside `\fpSup`.
 
 Two formats are involved:
 
-- **FSB4 sup** — executable/config data. `MultiExposure_v0.8.0.BIN` is one
+- **FSB4 sup** — executable/config data. `MultiExposure_v0.8.1.BIN` is one
   combined FSB4 sup carrying the C UI/config body, the resident ARM hook, and
   the FT4S page pack.
-- **FT4S page pack** — UI page data. In v0.8.0 it is embedded in the sup and
+- **FT4S page pack** — UI page data. In v0.8.1 it is embedded in the sup and
   installed from the loader block. The split fallback still reads it from
   `\fpSup\UI\<sup basename>.BIN`.
 
@@ -151,7 +160,7 @@ The FT4S pack is **not** a sup.
 
 ### Single-BIN layout
 
-The v0.8.0 file is 242,168 bytes:
+The v0.8.1 file is 242,168 bytes:
 
 | Field | Value |
 |---|---|
@@ -196,13 +205,13 @@ and registers pages.
 If the embedded install fails, the C falls back to:
 
 ```text
-ui_path(\fpSup\MultiExposure_v0.8.0.BIN)
-  -> \fpSup\UI\MultiExposure_v0.8.0.BIN
+ui_path(\fpSup\MultiExposure_v0.8.1.BIN)
+  -> \fpSup\UI\MultiExposure_v0.8.1.BIN
   -> fpui_read()
   -> fpui_install()
 ```
 
-The `--no-embed` build writes `MultiExposure_v0.8.0_split.BIN` with a zero pack
+The `--no-embed` build writes `MultiExposure_v0.8.1_split.BIN` with a zero pack
 size, so it always uses that file path. The split build is the emergency
 fallback; the release ships the embedded one.
 
@@ -225,19 +234,21 @@ lookup.
 - FT4S pack follows the hook file at `0x4F00`.
 - `file_len` covers the C body, hook, and pack.
 - `block_size` is `file_len + 0x2000` BSS, rounded up.
-- `struct me_state` lives in the BSS after the loaded file.
+- `struct me_state` lives in the first `0x1000` of the BSS after the file.
 
 The install entry:
 
 1. Validates the three stock Ver.5.02 hook sites.
-2. Calls `cave_alloc(0xF20)`.
-3. Copies the resident hook body into the loader cave.
-4. Zeroes the `0x180`-byte slot at `cave + 0xDA0`.
-5. Patches the three stock sites to the cave body.
+2. Computes this block's body at `block + align8(file_len) + 0x1000`.
+3. Copies the resident hook body from the combined file into that block BSS.
+4. Zeroes the `0x180`-byte slot at `body + 0xDA0`.
+5. Patches the three stock sites to `body + offset`.
 6. Flushes the I-cache and publishes the **MHF2** magic.
 
-On a warm boot it reuses a cave whose slot magic is already MHF2 (or replaces
-it if not). This is the warm-boot-safe path.
+There is no `cave_alloc`: the body and slot live in the sup's own loaded block,
+so the install does not compete for the loader's shared cave. On a warm boot it
+reuses the body only when the count site already points at this block's body
+and the slot magic is MHF2; otherwise it recopies and repatches.
 
 </details>
 
@@ -249,7 +260,7 @@ The three patched sites are:
 | Merge | `0xC0427854` | playback full-resolution transform / blend |
 | File open | `0xC0365FB0` | capture-name parser for `FPnnnnnn.JPG` |
 
-The slot lives at `cave + 0xDA0` and is `0x180` bytes. Its magic is **MHF2**
+The slot lives at `body + 0xDA0` and is `0x180` bytes. Its magic is **MHF2**
 (`0x3246484D`). Key fields include capture count, merge count, state, frame
 count, blend value, 48 MB accumulator pointer/handle, encoder result, output
 file number, ring count/head/ring[8], selected FP set, and playback jump state.
@@ -336,7 +347,7 @@ The page pack uses separate variable namespaces so it cannot collide with
 - `MS_*` for the select page;
 - `MB_*` for the blend page.
 
-The v0.8.0 pack has 157 variables (indices 0–156), with the blend block at
+The v0.8.1 pack has 157 variables (indices 0–156), with the blend block at
 145–156. The embedded pack is installed against the sup's own block; it is not
 an FSB4 sup.
 
@@ -378,11 +389,12 @@ counter.
 
 ### Testing and tooling
 
-- **21 offline tests** run against a fake loader under Unicorn, covering the
-  page pack, selection picker, blend page, hook install, capture ring, merge
-  math, collision naming, and alignment.
-- The v0.8.0 page test runs with **no UI file** in the fake loader, so it
-  passes only when the embedded pack installs from the combined block.
+- The offline tests run against a fake loader under Unicorn, covering the page
+  pack, selection picker, blend page, hook install, capture ring, merge math,
+  collision naming, and alignment.
+- The v0.8.1 page test runs with **no UI file** in the fake loader, so it
+  passes only when the embedded pack installs from the combined block; it needs
+  the Ver.5.02 firmware image and the fpSup loader-v4/uishare tooling.
 - `src/test_alignment.py` checks compiled `.text` alignment and rejects
   non-`.text` data.
 - `src/build.py` builds the one-BIN combined FSB4 sup. Building needs
@@ -395,14 +407,18 @@ counter.
   users obtain the loader environment from the fpSup project; this repository
   does not redistribute it.
 
-**Camera verification (2026-12-05):** the v0.8.0 one-BIN is camera-verified.
-The sup loaded from the loader block at `0xC504F780` (`file_len 0x3B1F8`,
-`block 0x3D200`, FT4S at `+0x4F00`, `ME_MAGIC` read back). There was **no UI
-file on the card**. The page showed **v0.8.0**; Blend opened the four-row
-**FT_MEBL** page; **Darkest** was selected and auto-returned. A 2-frame Darkest
-merge produced Status **Merged** and footer **Saved FP000003.JPG** (`FP000001`
-and `FP000002` already existed), with the expected darker result. After a
-reboot it appeared in playback at the end of the list.
+**Camera verification (2026-12-07):** the v0.8.1 one-BIN is camera-verified
+with the **full sup set plus USB-Shell** — the configuration that exhausted the
+v0.8.0 shared loader cave. The three stock sites were patched and `me_state`
+reported `hook_present=1`. The page build carries **v0.8.1**; Multi Exposure was On;
+two full-resolution JPEGs were counted (last frame `6000x4000`); **Select**
+listed the FP frames; and a merge produced a merged image that was visible after
+reboot. The hook body and slot now live in the sup's own block BSS, so the
+install no longer depends on loader cave space.
+
+The v0.8.0 one-BIN remains a historical release: it was camera-verified on
+2026-12-05 with a minimal card and no UI file, but its `cave_alloc` install
+failed once other fpSup modules had consumed the shared cave.
 
 ### Safety
 
@@ -423,7 +439,7 @@ reboot it appeared in playback at the end of the list.
   is at the end of the list.
 - Merged output uses low `FP000001+` numbers and collision-increments; it does
   not advance the camera's capture counter.
-- v0.8.0 single-BIN packaging is camera-verified (2026-12-05) on Ver.5.02;
+- v0.8.1 single-BIN packaging is camera-verified (2026-12-07) on Ver.5.02;
   other units/firmware are untested.
 - Experimental community tool. Keep a card backup.
 
