@@ -3,18 +3,19 @@
 
     python3 build.py [--fp-sup /path/to/fpSup] [--out FILE] [--no-embed]
 
-Writes `out/MultiExposure_v0.8.1.BIN` by default; the end user needs that one
-file.  `--no-embed` writes `out/MultiExposure_v0.8.1_split.BIN`, the old split
+Writes `out/MultiExposure_v0.9.0.BIN` by default; the end user needs that one
+file.  `--no-embed` writes `out/MultiExposure_v0.9.0_split.BIN`, the old split
 layout whose UI pack is still read from \\fpSup\\UI\\... .
 
 One file: the C UI/config body is the FSB4 entry (Thumb); the resident ARM hook
 install entry is placed at combined file offset 0x4000 and called by sup_entry.
 The FT4S page pack produced by build_mexp_ui.py follows the hook, aligned to a
 64-byte cache line, and the loader's cached block is its backing store.  The
-hook body and its 0x180-byte slot are copied into the same loaded block's BSS
+hook body and its 0x200-byte slot are copied into the same loaded block's BSS
 at block + align8(file_len) + HOOK_BSS_OFF; no second .BIN and no cave_alloc.
 The C state (struct me_state) occupies the first HOOK_BSS_OFF bytes of that
-BSS, so its size is capped at HOOK_BSS_OFF.
+BSS, so its size is capped at HOOK_BSS_OFF.  The block reserves BSS bytes past
+the file for the C state, the hook body and its slot.
 
 The C is compiled twice: pass 1 without out/mexp_build.h (pack size 0) to learn
 the hook's file length, then pass 2 with the generated offset/size so the
@@ -37,10 +38,10 @@ DEFAULT_FPSUP = pathlib.Path("/tmp/opencode/fpSup")
 IMAGE = pathlib.Path("/tmp/opencode/fp-research/MAIN_c0000000.bin")
 
 HOOK_INSTALL_OFF = 0x4000
-SLOT_OFF = 0xDA0
-SLOT_BYTES = 0x180
+SLOT_OFF = 0x2000
+SLOT_BYTES = 0x200
 HOOK_BSS_OFF = 0x1000
-BSS = 0x2000
+BSS = 0x4000
 
 PACK_MAGIC = 0x53345446  # "FT4S"
 MAX_BLOCK = 0x01000000
@@ -94,9 +95,9 @@ def main():
         HERE
         / "out"
         / (
-            "MultiExposure_v0.8.1_split.BIN"
+            "MultiExposure_v0.9.0_split.BIN"
             if a.no_embed
-            else "MultiExposure_v0.8.1.BIN"
+            else "MultiExposure_v0.9.0.BIN"
         )
     )
 
@@ -209,7 +210,7 @@ def main():
         )
         return
 
-    pack_path = HERE / "out" / "MultiExposure_v0.8.1_UI.BIN"
+    pack_path = HERE / "out" / "MultiExposure_v0.9.0_UI.BIN"
     pack = load_pack(pack_path)
 
     # Pass 1: no generated header, so the compiled pack offset/size are zero.

@@ -6,8 +6,14 @@
 The page is a copy of the fpSup home page structure (title row + five slots,
 paged) with its variables renamed MX_ so it cannot collide with FPSUP.BIN.
 The C sup installs it with fpsup_ui and fills the slots.  build.py appends this
-pack to the combined sup, so the default output is the v0.8.1 UI pack that the
+pack to the combined sup, so the default output is the v0.9.0 UI pack that the
 single-BIN build consumes.
+
+v0.9.0: page 1 slot 1 (Multi Exposure) is a popup-free jump/key row (key 42,
+MX_Jump1=1) for the single-press On/Off toggle.  FT_MEPS has no select-all row:
+rows 1-4 are the newest four captures and row 5 is retired (kept in the pack,
+never shown).  The sup selects the visible frames by default when the capture
+window changes.
 """
 
 import argparse
@@ -33,6 +39,10 @@ SEL_PAGE = "FT_MEPS"
 BLEND_PAGE = "FT_MEBL"
 MACHINE = B.HOME_MACHINE
 GO_VAR = "FT_Go"
+PROG_VAR = "MX_Prog"
+PROG_W_VAR = "MX_ProgW"
+TICK_VAR = "MX_Tick"
+TICK_MS = 200
 
 # The first eight entries must match home4_page.HOME_TEXTS because
 # home_vars() uses their indices for the first values.  The rest are ours.
@@ -54,7 +64,7 @@ TEXTS = list(B.HOME_TEXTS) + [
     "Developing",
     "Done",
     "Error",
-    "v0.8.1",
+    "v0.9.0",
     "1 / 2",
     "2 / 2",
     PAGE,  # the name fpui_open() gets from this page's text table
@@ -290,6 +300,228 @@ def select_row(pg, k):
     return out
 
 
+def footer_rect(pg, parent, name, color, x, y, w, h):
+    """A plain filled rectangle object under `parent`: objectBase + drawRect.
+
+    The objectBase copies the rows' Name box and keeps its 0x3 presence mask
+    (position + size only -- no is-visible/opacity/clip bits), so the rect is
+    laid out and painted as written.  The drawRect is manage_page.fill_rect's
+    native do-fill form, rect in object-local units.
+    """
+    oid = pg.take_id()
+    names = pg.pool
+    F.check(names.find(name) is not None, f"stock object name {name!r} missing")
+    head = bytearray(pg.raw[pg.src[F.ROW_NAME][0]])
+    put(head, 20, oid)
+    put(head, 24, parent)
+    put(head, 8, 2)  # objectBase + drawRect
+    put(head, 16, 0)
+    put(head, 28, names.find(name))
+    base = F.owned(
+        pg.raw[F.comp(pg.raw, pg.src[F.ROW_NAME], "objectBase", pg.pool)], oid
+    )
+    F.check(len(base) == 48, "objectBase donor changed size")
+    put(base, 28, 3)  # position + size only
+    struct.pack_into(">4f", base, 32, float(x), float(y), float(w), float(h))
+    draw = MP.fill_rect(pg, oid, color, float(w), float(h))
+    return [head, base, draw], oid
+
+
+def progress_bar(pg):
+    """Page 1's visible progress bar: the footer band's track and fill.
+
+    The old bar was the row container's last child, so it painted behind the
+    Status row and crossed its text line.  The footer band is free (hint text
+    ends at x = 538, version starts at 901), and the stock backdrop BG is the
+    footer's last child: siblings paint front-to-back in record order, so the
+    bar's records go before the track's, and both go immediately before the
+    BG's head record to land on top of the backdrop.
+
+    The fill binds MX_ProgW (0..300 design units, 0..100% x 3) to the two
+    fields the stock pages bind their tab width to: objectBase size[0]
+    (layout) and the drawRect's rect[2] (paint) -- FT_TabWidth's sub-index
+    form (manage_page.page_tabs).  The track is a plain 300 x 16 rectangle
+    with no bindings.
+    """
+    footer = next(
+        (
+            oid
+            for oid, v in pg.objs.items()
+            if v["name"] == "Footer"
+            and pg.objs.get(v["parent"], {}).get("name") == "Footers"
+        ),
+        None,
+    )
+    F.check(footer is not None, "no Footer object under Footers")
+    F.check(footer == 72, f"the footer is object {footer}, not 72")
+    bg = next(
+        (
+            oid
+            for oid, v in pg.objs.items()
+            if v["parent"] == footer and v["name"] == "BG"
+        ),
+        None,
+    )
+    F.check(bg is not None, "the footer has no BG backdrop")
+    footer_head = next(
+        i for i, r in enumerate(pg.seq) if u32(r, 0) == 0x10003 and u32(r, 20) == footer
+    )
+    kids = [
+        (i, u32(r, 20))
+        for i, r in enumerate(pg.seq)
+        if u32(r, 0) == 0x10003 and u32(r, 24) == footer
+    ]
+    F.check(
+        len(kids) == u32(pg.seq[footer_head], 16),
+        "the footer's child count disagrees with its records",
+    )
+    F.check(kids[-1][1] == bg, "the footer BG is no longer its last child")
+
+    bar, bar_oid = footer_rect(pg, footer, "ProgressBar", MP.ACCENT, 570, 42, 0, 16)
+    pg.bind_sub(bar, bar_oid, PROG_W_VAR, u32(bar[1], 24), "size", 0)
+    pg.bind_sub(bar, bar_oid, PROG_W_VAR, u32(bar[2], 24), "rect", 2)
+    track, _ = footer_rect(pg, footer, "Bar", 0x222222FF, 570, 42, 300, 16)
+
+    at = kids[-1][0]  # before the backdrop: the fill and track paint on top
+    pg.seq[at:at] = bar + track
+    pg.added += bar + track
+    put(pg.seq[footer_head], 16, u32(pg.seq[footer_head], 16) + 2)
+
+
+def timer_donor(pg):
+    """Y5_4_1's repeating timerEvent: timeout=800, repeat=1.
+
+    A timerEvent (0x10006) is a timer the GUI runs: mask at +32, timeout at
+    +36, repeat at +40 (the first property values).  This donor has mask 3, so
+    both are present; its one action (changePropertyByControl) is replaced.
+    """
+    for rec in F.N.split(F.SL.set_bytes("Y5_4_1")):
+        d = rec.to_bytes()
+        if (
+            u32(d, 0) == 0x10006
+            and pg.pool.text(u32(d, 8)) == "timerEvent"
+            and u32(d, 32) == 3
+            and u32(d, 40) == 1
+        ):
+            return bytearray(d)
+    raise SystemExit("no repeating timerEvent donor in Y5_4_1")
+
+
+def change_donor(pg):
+    """MainY5's appVariableChangeEvent on submenu_width: type 3, one action.
+
+    A change event (0x10006): variable-name at +36 (5-byte text: offset +
+    resolver flag), type at +41.  Re-owning it and swapping its action for a
+    controlAppVariable is how the page keeps MX_Tick alternating.
+    """
+    for d in pg.raw:
+        if (
+            u32(d, 0) == 0x10006
+            and pg.pool.text(u32(d, 8)) == "appVariableChangeEvent"
+            and len(d) == 45
+            and u32(d, 32) == 3
+            and pg.pool.text(u32(d, 36)) == "submenu_width"
+        ):
+            return bytearray(d)
+    raise SystemExit("no appVariableChangeEvent donor on submenu_width")
+
+
+def control_timer(pg, owner, event, order, target, operation):
+    """A controlTimer action: start (0) / stop (1) / toggle (2) the timerEvent
+    owned by object `target` (CUSTOM_QS timer 10679/10680).
+
+    MainY5's donors carry object-id only (mask 1); the operation word is
+    appended and the mask raised to 3.  The descriptor at 0xC2E015F0 spells
+    the enum: "Start\\nStop\\nToggle".
+    """
+    src = next(
+        r
+        for r in pg.raw
+        if u32(r, 0) == 0x10009
+        and pg.pool.text(u32(r, 8)) == "controlTimer"
+        and u32(r, 32) == 1
+    )
+    rec = bytearray(src) + b"\0\0\0\0"  # the operation word
+    put(rec, 4, len(rec))  # the record size counts the bytes
+    put(rec, 20, owner)
+    put(rec, 24, event)
+    put(rec, 28, order)
+    put(rec, 32, 3)  # object-id + operation
+    put(rec, 36, target)  # the timerEvent's owner object
+    put(rec, 40, operation)
+    return rec
+
+
+def add_timer(pg):
+    """A 200 ms repeating tick on the page root, visible to a sup watcher.
+
+    The GUI fires the timerEvent's controlAppVariable every TICK_MS, writing
+    MX_Tick=1 through the notifying setter.  Because appVariableChangeEvent is
+    change-triggered, a same-value write would stop calling the sup; the
+    change event on MX_Tick writes 0 straight back, so each tick is one 0->1
+    change (and a 1->0 reset).  The sup then sees a per-tick UI-thread call
+    without any key press; MX_Tick itself is bound to nothing (invisible).
+
+    A timer is inert until a controlTimer starts it, so a Start action is
+    appended to the page-entry screenEvent (the one enter_on_row edits; stock
+    type-1 events are where real pages start their timers).  MainY5 has no
+    onscreenleave event, so no Stop is wired here: the timer keeps running
+    after FT_MEXP is left (see the report).
+    """
+    root = next(k for k, v in pg.objs.items() if v["parent"] == 0)
+    by = F.by_object(pg.seq)
+    at = by[root][-1] + 1
+    local = max(F.P.local_ids(pg.seq, by[root]) | {0}) + 1
+
+    timer = timer_donor(pg)
+    put(timer, 16, 1)  # one action
+    put(timer, 24, root)
+    put(timer, 28, local)
+    put(timer, 32, 3)  # timeout + repeat present
+    put(timer, 36, TICK_MS)
+    put(timer, 40, 1)  # repeating
+    tick = pg.write(root, local, 1, TICK_VAR, 1)
+
+    change = change_donor(pg)
+    put(change, 16, 1)  # one action
+    put(change, 24, root)
+    put(change, 28, local + 1)
+    pg.private(change, 36, TICK_VAR)
+    clear = pg.write(root, local + 1, 1, TICK_VAR, 0)
+
+    recs = [timer, tick, change, clear]
+    pg.seq[at:at] = recs
+    pg.added += recs
+    obj = by[root][0]
+    put(pg.seq[obj], 8, u32(pg.seq[obj], 8) + 2)
+
+    # Start the timer when the page opens: the screenEvent enter_on_row edits.
+    at_enter = next(
+        i
+        for i, r in enumerate(pg.seq)
+        if len(r) >= 32
+        and u32(r, 0) == 0x10006
+        and F.pool_name(pg, r) == "screenEvent"
+        and any(
+            F.pool_name(pg, a) == "controlFocus"
+            for a in pg.seq[i + 1 : i + 1 + u32(r, 16)]
+        )
+    )
+    ev = pg.seq[at_enter]
+    n = u32(ev, 16)
+    order = (
+        max(
+            (u32(pg.seq[j], 28) for j in range(at_enter + 1, at_enter + 1 + n)),
+            default=0,
+        )
+        + 1
+    )
+    start = control_timer(pg, u32(ev, 24), u32(ev, 28), order, root, 0)
+    pg.seq.insert(at_enter + 1 + n, start)
+    put(ev, 16, n + 1)
+    pg.added.append(start)
+
+
 def build_page(img, pool):
     """home4_page.build_home with a custom header and a Return MENU action."""
     pg = MP.Management(img, pool)
@@ -324,12 +556,16 @@ def build_page(img, pool):
 
     row0 = 0
     for k in range(H.SLOTS):
-        if k in (3, 4):  # Select and Blend: popup-free jump rows
+        if k in (1, 3, 4):
+            # Slot 1 Multi Exposure: single-press On/Off (key 42, no popup).
+            # Slots 3/4 Select and Blend: popup-free jump rows.
             out = select_row(pg, k)
         else:
             out, rm = H.setting_row(pg, k)
             row0 = row0 or rm[MP.SELECT]
         pg.add(out)
+
+    add_timer(pg)
 
     pg.root_focus(MP.FOCUS)
     enter_on_row(pg, F.ROW_ITEM)
@@ -338,6 +574,7 @@ def build_page(img, pool):
     inert_keys(pg, 55, ("Left", "Right"))  # tab bar's pager keys -> no-op
     MP.enter_write(pg, GO_VAR, 0)  # clear the fpSup page's open request
     MP.chrome(pg)
+    progress_bar(pg)  # the footer's OK/version texts exist; splice before its BG
     MP.colour_clips(pg)
     page, refs = pg.finish()
     return page, [(o, rename(t)) for o, t in refs], row0
@@ -361,6 +598,10 @@ def sel_rename(name):
 def build_select_page(img, pool):
     """FT_MEPS: five popup-free rows cloned from MainY5's Y5_1 row (the donor
     ft6_page.build_list uses for the static list), not the stock popup rows.
+
+    Five rows are cloned, but the sup only ever populates rows 1-4: row 5 is the
+    retired select-all slot, kept in the pack so the variable order and the
+    ROWS_PARENT count of 5 do not shift, and never shown.
 
     Each row is a JUMP/ACTION row: its Name is MS_N<k>, its value column
     MS_A<k> (the "*" selection mark), Right/OK write MS_Key = k, and a
@@ -524,7 +765,7 @@ def main():
     ap.add_argument(
         "--out",
         type=pathlib.Path,
-        default=HERE / "out" / "MultiExposure_v0.8.1_UI.BIN",
+        default=HERE / "out" / "MultiExposure_v0.9.0_UI.BIN",
     )
     a = ap.parse_args()
 
@@ -538,6 +779,9 @@ def main():
     variables = [(ty, rename(name), first) for ty, name, first in B.home_vars(row0)]
     variables += sel_vars()
     variables += blend_vars()
+    variables.append((B.VAR_INT, PROG_VAR, 0))  # index 157: the task's 0..100 echo
+    variables.append((B.VAR_INT, TICK_VAR, 0))  # index 158: the sup's tick
+    variables.append((B.VAR_INT, PROG_W_VAR, 0))  # index 159: the footer bar
     data, info = B.ft4_file(
         [
             (PAGE, (page, refs)),

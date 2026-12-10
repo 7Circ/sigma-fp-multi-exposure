@@ -6,7 +6,7 @@ The loader only maps `.text`; a nonempty `.rodata`/`.data` section would also
 be a silent crash.  This test compiles the sup with the real build flags and
 checks both.
 
-v0.8.1 compiles against the generated out/mexp_build.h so the embedded-pack
+v0.9.0 compiles against the generated out/mexp_build.h so the embedded-pack
 helper is part of the checked .text (not the 0/0 default).  When the header is
 missing the test writes the equivalent fallback header to a temp dir, so the
 same code path is still compiled.  A second pass adds -DMEXP_UI_ONLY to check
@@ -31,7 +31,7 @@ FALLBACK_HEADER = (
     "#ifndef MEXP_BUILD_H\n"
     "#define MEXP_BUILD_H\n"
     "#define ME_UI_PACK_OFF 0x4F00u\n"
-    "#define ME_UI_PACK_SIZE 0x362F4u\n"
+    "#define ME_UI_PACK_SIZE 0x34C7Au\n"
     "#endif\n"
 )
 

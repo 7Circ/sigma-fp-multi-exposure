@@ -1,10 +1,13 @@
 /*
- * mexp_hook_sup.S - Multi Exposure v0.8.1 resident hook, three sites (MHF2).
+ * mexp_hook_sup.S - Multi Exposure v0.9.0 resident hook, three sites (MHF2).
  *
  * Site 1  0xC037D8F0  count body
  *   counts one 6064x4042 still-JPEG save with a file object while the slot is
  *   armed (state == 1); capture_count++, last-save marker, and the ring entry
  *   S_RING[((count-1)&7)] / S_RING_COUNT / S_RING_HEAD for page 3.
+ *   A save while the slot is DONE (state 3, a finished merge) first re-arms it:
+ *   the first shot after a merge starts a fresh capture sequence (state 1 and
+ *   count/ring cleared), so shooting continues without Reset or a reboot.
  *
  * Site 2  0xC0427854  full-res merge body
  *   state == 2 (merge running) feeds the 6000x4000 -> 2048x1364 playback call:
@@ -34,9 +37,10 @@
  *   entry for the current capture.  Mode 1 (read) opens are ignored.  It
  *   resumes the stock function at 0xC0365FC0.
  *
- * Slot body+0xDA0 (MHF2, 0x180 bytes):
+ * Slot body+0x2000 (MHF2, 0x200 bytes):
  *   +0x00 magic  0x3246484D  +0x04 capture count  +0x08 merge count
- *   +0x0C state (1 armed, 2 merging, 3 done, 4 error, 5 wait entry)
+ *   +0x0C state (1 armed, 2 merging, 3 done, 4 error, 5 wait entry,
+ *                6 task request, 7 task running)
  *   +0x10 frames             +0x14 blend (0 add, 1 average, 2 brightest, 3 darkest)
  *   +0x18 acc buffer         +0x1C source
  *   +0x20 out pointer        +0x24 out size
@@ -49,7 +53,29 @@
  *   +0x70 sel count  +0x74 sel fp[5]  +0x88 PB pointer  +0x8C current fp
  *   +0x90 current idx  +0x94 next idx  +0x98 jumping  +0x9C target fp
  *   +0xA0 retries  +0xA4 last fp  +0xA8 entry done  +0xAC consumed mask
+ *   +0xB0 progress name ptr (published, unused by the task)
+ *   +0xB4 completion text ptr   +0xB8 task id
  *   +0xBC playback message (0xBC mutable bytes)
+ *   +0x178 merge-task fields (0x84 reserved bytes to +0x1FC):
+ *   +0x178 stage  +0x17C frame  +0x180 error  +0x184 work
+ *   +0x188 work high  +0x18C acc  +0x190 acc high  +0x194 jpeg
+ *   +0x198 jpeg high  +0x19C heartbeat  +0x1A0 progress
+ *
+ * body_start is the parked merge task's entry (task_entry).  The task polls the
+ * slot for state 6, claims it as 7 and runs task_run, the menu merge engine:
+ * it allocates the work/acc/jpeg buffers, reads and hardware-decodes each
+ * selected JPEG, blends them in selection order, encodes and writes the result,
+ * and publishes progress in S_T_PROG (0x1A0) plus the result text through 0xB4.
+ * The task thread calls no GUI setter: the C's 200 ms page tick reads S_T_PROG
+ * and posts the visible footer bar (MX_ProgW).  ME_TASK_FLOW=1 in the C makes
+ * that the primary Merge path; a task that could not be created falls back to
+ * the camera-verified Play flow (state 5).
+ *
+ * The merge engine is one set of routines after merge_end -- buf_alloc,
+ * buf_free, read_jpeg, decode_jpeg, copy_frame, blend_frame, encode_to,
+ * write_output and path_num -- and the state 2/5 body calls them.
+ * They preserve r4-r11 (the caller's slot and frame base) and never touch the
+ * state machine; the Phase B2 task path calls the same routines.
  *
  * The entry checks all three stock sites, copies the body into this same loaded
  * block's BSS at block + align8(file_len) + HOOK_BSS_OFF, patches all three
@@ -64,9 +90,10 @@
 .equ SITE_COUNT, 0xC037D8F0
 .equ SITE_MERGE, 0xC0427854
 .equ SITE_FOPEN, 0xC0365FB0
-.equ SLOT_OFF,   0xDA0
+.equ SLOT_OFF,   0x2000
 .equ HOOK_BSS_OFF, 0x1000
-.equ SLOT_WORDS, 0x60
+.equ SLOT_WORDS, 0x80
+.equ SLOT_BYTES, 0x200
 .equ MAGIC,      0x3246484D
 .equ PROVIDE_ID, 0x3246484D
 
@@ -102,7 +129,26 @@
 .equ S_LAST_FP, 0xA4
 .equ S_ENTRY_DONE, 0xA8
 .equ S_CONSUMED, 0xAC
+/* Phase 0 UI anchors: the progress variable's resident name (published by the
+ * C but no longer read by the task), the completion-text buffer, and the parked
+ * task id.  slot_zero_request() in the C preserves them. */
+.equ S_PROG_NAME, 0xB0
+.equ S_TEXT_PTR, 0xB4
+.equ S_TASK,     0xB8
 .equ S_MSG,     0xBC
+
+/* Merge-task fields: buffer pairs, stage/frame/error/progress/heartbeat. */
+.equ S_T_STAGE,  0x178
+.equ S_T_FRAME,  0x17C
+.equ S_T_ERR,    0x180
+.equ S_T_WORK,   0x184
+.equ S_T_WORKH,  0x188
+.equ S_T_ACC,    0x18C
+.equ S_T_ACCH,   0x190
+.equ S_T_JPEG,   0x194
+.equ S_T_JPEGH,  0x198
+.equ S_T_HB,     0x19C
+.equ S_T_PROG,   0x1A0
 
 .equ F_ALLOC,   0xC001CF78
 .equ F_GET,     0xC001D038
@@ -115,14 +161,46 @@
 .equ F_CORE1,   0xC042E920
 .equ F_CORE2,   0xC042EC90
 .equ F_FLUSH,   0xC000EABC
-.equ F_FMGR,    0xC0444658
-.equ F_VOL,     0xC0444698
 .equ F_CTOR,    0xC0365E90
 .equ F_OPEN,    0xC0365FB0
 .equ F_WRITE,   0xC03660E8
+.equ F_CLOSE,   0xC0366020
 .equ F_DTOR,    0xC0365ED0
+/* JPEG read path (sdp2_probe.S): file manager -> volume, the file object,
+ * its size/read, and the Sigpro construct/decode pair.  F_FSIZE is the file
+ * size (0xC0366680), distinct from the encoder's F_SIZE (0xC0424180). */
+.equ F_FILE_MGR, 0xC0444658
+.equ F_VOLUME,   0xC0444698
+.equ F_FSIZE,    0xC0366680
+.equ F_READ,     0xC0366060
+.equ F_POOL,     0xC0426828
+.equ F_DCOMP,    0xC0425F60
+.equ F_DECODE,   0xC042EC18
+.equ POOL_GLOB,  0xC2F21240
+/* Sigpro release: the scalar deleting destructor stock decode_jpeg calls on the
+ * previous frame's object.  F_SIGDTOR(obj, 3) runs the class destructor and
+ * returns the 0x50 block to OpNew pool 0xC2F21240[+0x10].  (Calling the
+ * destructor 0xC042EBD8(obj, 1) instead routes to the generic heap free, not
+ * the pool; 0xC042EF30 is a different class.) */
+.equ F_SIGDTOR,  0xC0426B00
+
+/* Parked merge task: the pair the C publishes at 0xB8 (the resident task id). */
+.equ F_DLY_TSK, 0xC03705D8       @ tk_dly_tsk(ms)
+
+.equ TT_BADREQ,  0
+.equ TT_OPEN,    12
+.equ TT_DECODE,  29
+.equ TT_BLEND,   43
+.equ TT_ENCODE,  56
+.equ TT_WRITE,   70
+.equ TT_ALLOC,   83
+.equ TT_MERGED,  96
+.equ TT_BADSIZE, 103
 
 .equ ASIZE,     49021376
+/* Largest still JPEG read for the task path.  The camera's 6064x4042 frames
+ * run up to ~14.8 MB; 24 MiB leaves headroom for the read buffer. */
+.equ JPEGMAX,   0x1800000
 #ifndef SIZE
 #define SIZE       48000000
 #endif
@@ -135,17 +213,29 @@
 .equ OUTBUF,    0x52E01000
 .equ ENCW,      6000
 .equ ENCH,      4000
+.equ FILE_TRIES, 1000           @ output-number attempts before merge_error
 
 .macro LDA reg, value
     movw    \reg, #:lower16:\value
     movt    \reg, #:upper16:\value
 .endm
 
+/* Slot base for a body function: \reg = body_start + SLOT_OFF.  \anchor is a
+ * label right after the adr, so ADR only has to reach the next instruction.  At
+ * SLOT_OFF 0x2000 a bare `add reg, reg, #(SLOT_OFF - func_off)` would need a
+ * rotated immediate the ADD encoding does not have. */
+.macro SLOT_BASE reg, anchor, tmp
+    adr     \reg, \anchor
+\anchor:
+    LDA     \tmp, SLOT_OFF - (\anchor - body_start)
+    add     \reg, \reg, \tmp
+.endm
+
 /* --------------------------------------------------------------- entry */
 /* Combined-file install entry (ARM, at combined offset 0x4000).  The C
  * sup_entry calls this before any MHF2 lookup.  The hook body source is
  * resident in this FSB4 file; it is copied into this same loaded block's BSS,
- * at block + align8(file_len) + HOOK_BSS_OFF, and the 0x180-byte slot follows
+ * at block + align8(file_len) + HOOK_BSS_OFF, and the 0x200-byte slot follows
  * at body + SLOT_OFF.  No cave_alloc and no second .BIN: the loader's cached
  * block is the backing store, so the body and slot live exactly as long as the
  * sup does.  Expecting the body inside this block's own BSS (rather than the
@@ -270,7 +360,8 @@ zero_slot:
 
     LDA     r4, SITE_COUNT
     LDA     r5, 0xE51FF004
-    mov     r3, r7                  @ COUNT_OFF is 0
+    LDA     r3, COUNT_OFF
+    add     r3, r7, r3
     str     r3, [r4, #4]
     str     r5, [r4]
 
@@ -303,9 +394,283 @@ install_fail:
     mov     r0, #0
     pop     {r4-r11, pc}
 
-/* ------------------------------------------------------------- count body */
+/* ------------------------------------------------------------- task body */
+/* The C creates this task at body_start (T_CTSK task = body pointer) and parks
+ * it here.  It polls the slot; a state-6 request is claimed as 7 and handed to
+ * task_run (the merge engine below), then it sleeps 1000 ms. */
 .align 4
 body_start:
+task_entry:
+    bl      task_poll
+    LDA     r12, F_DLY_TSK
+    mov     r0, #1000
+    blx     r12
+    b       task_entry
+
+task_poll:
+    mov     r6, lr                  @ task_run's bl clobbers lr
+    SLOT_BASE r4, task_anchor, r3
+    ldr     r5, [r4, #S_STATE]
+    cmp     r5, #6
+    bne     tp_return
+    mov     r5, #7
+    str     r5, [r4, #S_STATE]
+    dmb     sy
+    ldr     r5, [r4, #S_STATE]
+    cmp     r5, #7
+    bne     tp_return               @ another writer moved the state: abort
+    bl      task_run
+tp_return:
+    bx      r6
+
+task_run:
+    push    {r4-r11, lr}
+    sub     sp, sp, #4
+    SLOT_BASE r4, task_run_anchor, r3
+
+    @ fresh request: stage 1, no error, no progress
+    mov     r0, #1
+    str     r0, [r4, #S_T_STAGE]
+    mov     r0, #0
+    str     r0, [r4, #S_T_ERR]
+    str     r0, [r4, #S_T_PROG]
+
+    @ 2..4 selected frames, every FP known
+    ldr     r5, [r4, #S_SEL_COUNT]
+    cmp     r5, #2
+    blo     task_bad
+    cmp     r5, #4
+    bhi     task_bad
+    mov     r6, #0
+tr_validate:
+    cmp     r6, r5
+    bge     tr_valid
+    add     r1, r4, #S_SEL_FP
+    ldr     r0, [r1, r6, lsl #2]
+    cmp     r0, #0
+    beq     task_bad
+    add     r6, r6, #1
+    b       tr_validate
+tr_valid:
+
+    @ buffers, large to small: work and acc from the type-9 pool, the JPEG
+    @ source from the file-buffer class (0xB) with 24 MiB of headroom
+    mov     r0, #9
+    LDA     r1, 0x5000000
+    bl      buf_alloc
+    str     r0, [r4, #S_T_WORKH]
+    str     r1, [r4, #S_T_WORK]
+    cmp     r0, #0
+    beq     task_alloc_fail
+    cmp     r1, #0
+    beq     task_alloc_fail
+    mov     r7, r1                  @ work
+
+    mov     r0, #9
+    LDA     r1, ASIZE
+    bl      buf_alloc
+    str     r0, [r4, #S_T_ACCH]
+    str     r1, [r4, #S_T_ACC]
+    cmp     r0, #0
+    beq     task_alloc_fail
+    cmp     r1, #0
+    beq     task_alloc_fail
+    mov     r8, r1                  @ acc
+
+    mov     r0, #0xB
+    LDA     r1, JPEGMAX
+    bl      buf_alloc
+    str     r0, [r4, #S_T_JPEGH]
+    str     r1, [r4, #S_T_JPEG]
+    cmp     r0, #0
+    beq     task_alloc_fail
+    cmp     r1, #0
+    beq     task_alloc_fail
+    mov     r9, r1                  @ jpeg source
+
+    @ one decode per selected frame, in selection order
+    mov     r6, #0
+tr_frame_loop:
+    cmp     r6, r5
+    bge     tr_encode
+    str     r6, [r4, #S_T_FRAME]
+    str     r6, [r4, #S_T_HB]
+
+    @ stage 2: name -> read
+    mov     r0, #2
+    str     r0, [r4, #S_T_STAGE]
+    add     r1, r4, #S_SEL_FP
+    ldr     r0, [r1, r6, lsl #2]
+    adr     r1, tr_path_a
+tr_path_a:
+    LDA     r3, task_path - tr_path_a
+    add     r1, r1, r3
+    bl      path_num
+
+    adr     r0, tr_path_b
+tr_path_b:
+    LDA     r3, task_path - tr_path_b
+    add     r0, r0, r3
+    mov     r1, r9
+    LDA     r2, JPEGMAX
+    bl      read_jpeg
+    cmp     r0, #0
+    beq     task_read_fail
+    cmn     r0, #1
+    beq     task_big_fail
+
+    @ stage 3: hardware decode into the work frame
+    mov     r0, #3
+    str     r0, [r4, #S_T_STAGE]
+    mov     r0, r9
+    mov     r1, r7
+    bl      decode_jpeg
+    cmp     r0, #0
+    beq     task_decode_fail
+
+    @ stage 4: frame 0 copies, the rest blend in selection order
+    mov     r0, #4
+    str     r0, [r4, #S_T_STAGE]
+    cmp     r6, #0
+    bne     tr_blend
+    mov     r0, r7
+    mov     r1, r8
+    bl      copy_frame
+    b       tr_count
+tr_blend:
+    ldr     r0, [r4, #S_BLEND]
+    mov     r1, r6                  @ k: the average divisor is k+1
+    mov     r2, r7
+    mov     r3, r8
+    bl      blend_frame
+    cmp     r0, #0
+    beq     task_blend_fail
+tr_count:
+    ldr     r0, [r4, #S_MERGE]
+    add     r0, r0, #1
+    str     r0, [r4, #S_MERGE]
+
+    @ progress = prog_tab[prog_base[N-2] + k]
+    adr     r2, tr_pb_a
+tr_pb_a:
+    LDA     r3, prog_base - tr_pb_a
+    add     r2, r2, r3
+    sub     r0, r5, #2
+    ldr     r0, [r2, r0, lsl #2]
+    add     r0, r0, r6
+    adr     r2, tr_pt_a
+tr_pt_a:
+    LDA     r3, prog_tab - tr_pt_a
+    add     r2, r2, r3
+    ldrb    r0, [r2, r0]
+    str     r0, [r4, #S_T_PROG]
+
+    add     r6, r6, #1
+    b       tr_frame_loop
+
+tr_encode:
+    @ stage 5: encode the accumulator into the work buffer
+    mov     r0, #5
+    str     r0, [r4, #S_T_STAGE]
+    mov     r0, #0
+    str     r0, [r4, #S_OUTSIZE]    @ so a chain failure is not read as a size
+    mov     r0, r8
+    mov     r1, r7
+    bl      encode_to
+    cmp     r0, #0
+    beq     task_encode_fail
+    mov     r0, #95
+    str     r0, [r4, #S_T_PROG]
+
+    @ stage 6: write the work buffer
+    mov     r0, #6
+    str     r0, [r4, #S_T_STAGE]
+    mov     r0, r7
+    ldr     r1, [r4, #S_OUTSIZE]
+    bl      write_output
+    cmp     r0, #0
+    beq     task_write_fail
+    mov     r0, #100
+    str     r0, [r4, #S_T_PROG]
+
+    @ success: free acc, work, jpeg; stage 7; "Merged"; state 3
+    mov     r0, r4
+    bl      task_free_all
+    mov     r0, #7
+    str     r0, [r4, #S_T_STAGE]
+    mov     r0, #TT_MERGED
+    bl      task_text
+    dmb     sy
+    mov     r0, #3
+    str     r0, [r4, #S_STATE]
+    dmb     sy
+    b       task_return
+
+task_bad:
+    mov     r0, r4
+    mov     r1, #1
+    mov     r2, #TT_BADREQ
+    bl      task_fail
+    b       task_return
+task_alloc_fail:
+    mov     r0, r4
+    mov     r1, #3
+    mov     r2, #TT_ALLOC
+    bl      task_fail
+    b       task_return
+task_read_fail:
+    mov     r0, r4
+    mov     r1, #4
+    mov     r2, #TT_OPEN
+    bl      task_fail
+    b       task_return
+task_big_fail:
+    mov     r0, r4
+    mov     r1, #5
+    mov     r2, #TT_BADSIZE
+    bl      task_fail
+    b       task_return
+task_decode_fail:
+    mov     r0, r4
+    mov     r1, #8
+    mov     r2, #TT_DECODE
+    bl      task_fail
+    b       task_return
+task_blend_fail:
+    mov     r0, r4
+    mov     r1, #8
+    mov     r2, #TT_BLEND
+    bl      task_fail
+    b       task_return
+task_encode_fail:
+    mov     r1, #9
+    ldr     r0, [r4, #S_OUTSIZE]
+    cmp     r0, #0
+    beq     te_err
+    LDA     r2, SIZE
+    cmp     r0, r2
+    bls     te_err                  @ 0 < size <= SIZE is the chain's 9
+    mov     r1, #10                 @ the encoder's own size rejection
+te_err:
+    mov     r0, r4
+    mov     r2, #TT_ENCODE
+    bl      task_fail
+    b       task_return
+task_write_fail:
+    mov     r0, r4
+    mov     r1, #11
+    mov     r2, #TT_WRITE
+    bl      task_fail
+    b       task_return
+
+task_return:
+    add     sp, sp, #4
+    pop     {r4-r11, lr}
+    bx      lr
+
+
+/* ------------------------------------------------------------- count body */
+.align 4
 count_start:
     stmdb   sp!, {r0-r12, lr}
     mov     r11, r1                 @ job
@@ -323,16 +688,43 @@ count_start:
     cmp     r12, #0
     beq     count_resume
 
-    adr     r4, count_start
-    add     r4, r4, #SLOT_OFF
+    adr     r4, count_anchor
+count_anchor:
+    LDA     r3, SLOT_OFF - (count_anchor - body_start)
+    add     r4, r4, r3
     ldr     r12, [r4]
     LDA     r3, MAGIC
     cmp     r12, r3
     bne     count_resume
     ldr     r12, [r4, #S_STATE]
-    cmp     r12, #1                 @ armed only
-    bne     count_resume
+    cmp     r12, #1                 @ armed: record this save
+    beq     count_go
+    cmp     r12, #3
+    bne     count_resume            @ idle/merging/error/wait/task: not a save
 
+    @ DONE + first save: lazily start a fresh capture sequence.  Claim 3 -> 1
+    @ atomically; a concurrent Merge/Reset wins and this save is simply
+    @ uncounted (the next save retries).  The A32 assembler takes LDREX/STREX
+    @ base-only, so r3 carries slot+S_STATE.
+    add     r3, r4, #S_STATE
+count_claim:
+    ldrex   r12, [r3]
+    cmp     r12, #3
+    bne     count_resume
+    mov     r12, #1
+    strex   r0, r12, [r3]
+    cmp     r0, #0
+    bne     count_resume
+    dmb     sy
+    mov     r0, #0
+    str     r0, [r4, #S_COUNT]
+    add     r3, r4, #S_RING_COUNT
+    mov     r5, #10                 @ count, head, ring[8]
+count_rearm_zero:
+    str     r0, [r3], #4
+    subs    r5, r5, #1
+    bne     count_rearm_zero
+count_go:
     ldr     r12, [r4, #S_COUNT]
     add     r12, r12, #1
     str     r12, [r4, #S_COUNT]
@@ -368,8 +760,10 @@ merge_start:
     mov     r11, sp
     sub     sp, sp, #0xE0
 
-    adr     r4, merge_start
-    add     r4, r4, #(SLOT_OFF - MERGE_OFF)
+    adr     r4, merge_anchor
+merge_anchor:
+    LDA     r3, SLOT_OFF - (merge_anchor - body_start)
+    add     r4, r4, r3
     mov     r10, #0                 @ r10 = 1: playback-entry transform
     ldr     r5, [r4, #S_STATE]
     cmp     r5, #2
@@ -380,19 +774,16 @@ merge_start:
     b       merge_proceed
 
 not_merging:
-    @ not merging: free an accumulator left by an aborted merge / Reset
-    ldr     r0, [r4, #S_HANDLE]
-    cmp     r0, #0
+    @ not merging: free an accumulator left by an aborted merge / Reset.  States
+    @ 6/7 belong to the parked task, which owns the handle/acc pair.
+    cmp     r5, #6
     beq     merge_resume
-    ldr     r1, [r4, #S_ACC]
-    cmp     r1, #0
-    beq     nb_clear
-    LDA     r12, F_FREE
-    blx     r12
-nb_clear:
-    mov     r5, #0
-    str     r5, [r4, #S_HANDLE]
-    str     r5, [r4, #S_ACC]
+    cmp     r5, #7
+    beq     merge_resume
+    mov     r0, r4
+    mov     r1, #S_HANDLE
+    mov     r2, #S_ACC
+    bl      buf_free
     b       merge_resume
 
 merge_proceed:
@@ -545,303 +936,80 @@ ss_found:
 /* --------------------------------------------------------- blend / encode */
 alloc_frame0:
     bl      alloc_acc
-    ldr     r6, [r4, #S_SRC]
-    ldr     r7, [r4, #S_ACC]
-    LDA     r12, COPYBLK
-mcopy:
-    ldmia   r6!, {r0, r1, r2, r3, r5, r8, r9, r10}
-    stmia   r7!, {r0, r1, r2, r3, r5, r8, r9, r10}
-    subs    r12, r12, #1
-    bne     mcopy
+    cmp     r0, #0
+    beq     merge_error
+    ldr     r0, [r4, #S_SRC]
+    ldr     r1, [r4, #S_ACC]
+    bl      copy_frame
     mov     r5, #1
     str     r5, [r4, #S_MERGE]
     b       after_blend
 
 have_acc_blend:
     bl      alloc_acc
+    cmp     r0, #0
+    beq     merge_error
     ldr     r0, [r4, #S_BLEND]
-    cmp     r0, #1
-    beq     m_average
-    cmp     r0, #2
-    beq     m_bright
-    cmp     r0, #3
-    beq     m_darkest
-    b       madd_setup
+    ldr     r1, [r4, #S_MERGE]      @ k: the average divisor is k+1
+    ldr     r2, [r4, #S_SRC]
+    ldr     r3, [r4, #S_ACC]
+    bl      blend_frame
+    cmp     r0, #0
+    beq     merge_error
+    ldr     r5, [r4, #S_MERGE]
+    add     r5, r5, #1
+    str     r5, [r4, #S_MERGE]
+    b       after_blend
 
-    @ allocate the 48 MB accumulator on first use.  r11 is the return
-    @ address: the firmware calls below clobber lr.
+/* The 48 MB accumulator is allocated on first use.  r4 is the slot; returns 1
+ * with S_HANDLE/S_ACC live, or 0 after storing whatever the calls returned (the
+ * error path frees a live handle).  The 0x57000000..0x5F900000 window and the
+ * two sentinel words prove the pointer before the blend loops trust it. */
 alloc_acc:
-    mov     r11, lr
+    push    {r4-r10, lr}
     ldr     r7, [r4, #S_ACC]
     cmp     r7, #0
-    bne     alloc_ret
+    bne     aa_ok
 
     mov     r0, #9
-    LDA     r12, F_ALLOC
-    blx     r12
-    str     r0, [r4, #S_HANDLE]
-    cmp     r0, #0
-    beq     merge_error
     LDA     r1, ASIZE
-    LDA     r2, 0x1000
-    mov     r3, #0
-    mov     r5, #0
-    str     r5, [sp]
-    str     r5, [sp, #4]
-    LDA     r12, F_GET
-    blx     r12
-    str     r0, [r4, #S_ACC]
+    bl      buf_alloc
+    str     r0, [r4, #S_HANDLE]
+    str     r1, [r4, #S_ACC]
     cmp     r0, #0
-    beq     merge_error
+    beq     aa_fail
+    cmp     r1, #0
+    beq     aa_fail
+    mov     r7, r1
     LDA     r9, 0x57000000
-    cmp     r0, r9
-    blo     merge_error
+    cmp     r7, r9
+    blo     aa_fail
     LDA     r9, ASIZE
-    adds    r9, r0, r9
-    bcs     merge_error             @ acc + ASIZE must not wrap
+    adds    r9, r7, r9
+    bcs     aa_fail                 @ acc + ASIZE must not wrap
     LDA     r12, 0x5F900000
     cmp     r9, r12
-    bhi     merge_error
-    mov     r7, r0
+    bhi     aa_fail
     LDA     r9, 0x5A5A0001
     str     r9, [r7]
     ldr     r10, [r7]
     cmp     r10, r9
-    bne     merge_error
+    bne     aa_fail
     LDA     r9, SIZE - 4
     add     r9, r7, r9
     LDA     r0, 0x5A5A0002
     str     r0, [r9]
     ldr     r10, [r9]
     cmp     r10, r0
-    bne     merge_error
-
-alloc_ret:
-    bx      r11
-
-    @ add: Y saturating add, U/V average
-madd_setup:
-    ldr     r6, [r4, #S_SRC]
-    ldr     r7, [r4, #S_ACC]
-    LDA     r11, SIZE
-    LDA     r2, 0x00FF00FF
-madd:
-    ldr     r0, [r6], #4
-    ldr     r1, [r7]
-    and     r3, r0, r2
-    and     r12, r1, r2
-    add     r3, r3, r12
-    usat16  r3, #8, r3
-    and     r3, r3, r2
-    lsr     r0, r0, #8
-    lsr     r1, r1, #8
-    and     r0, r0, r2
-    and     r1, r1, r2
-    add     r0, r0, r1
-    LDA     r12, 0x00010001
-    add     r0, r0, r12
-    lsr     r0, r0, #1
-    and     r0, r0, r2
-    lsl     r0, r0, #8
-    orr     r0, r0, r3
-    str     r0, [r7], #4
-    subs    r11, r11, #4
-    bne     madd
-    b       blend_done
-
-m_average:
-    @ equal N-frame mean, maintained incrementally:
-    @   frame 0 copied; for frame k (k = merge_count before increment) the
-    @   accumulator holds k frames, so acc = (acc*k + new + round) / (k+1).
-    @ Frames is 2..4, so the divisor is 2, 3 or 4; each 8-bit component is
-    @ processed independently (YUYV word) and packed back.
-    ldr     r5, [r4, #S_MERGE]
-    add     r5, r5, #1              @ divisor = k+1
-    ldr     r6, [r4, #S_SRC]
-    ldr     r7, [r4, #S_ACC]
-    LDA     r11, SIZE
-    cmp     r5, #2
-    beq     mavg2
-    cmp     r5, #3
-    beq     mavg3
-    cmp     r5, #4
-    beq     mavg4
-    b       merge_error
-
-    @ divisor 2: unchanged 2-frame mean (shift)
-mavg2:
-    LDA     r2, 0xFEFEFEFE
-    LDA     r3, 0x01010101
-mavg2_loop:
-    ldr     r0, [r6], #4
-    ldr     r1, [r7]
-    mov     r8, r0
-    mov     r12, r1
-    and     r0, r0, r2
-    and     r1, r1, r2
-    lsr     r0, r0, #1
-    lsr     r1, r1, #1
-    add     r0, r0, r1
-    and     r8, r8, r12
-    and     r8, r8, r3
-    add     r0, r0, r8
-    str     r0, [r7], #4
-    subs    r11, r11, #4
-    bne     mavg2_loop
-    b       blend_done
-
-    @ divisor 3: (2*acc + new + 1) / 3 via reciprocal 0x5556, per byte
-mavg3:
-    LDA     r2, 0x00FF00FF
-    LDA     r8, 0x00010001
-    LDA     r9, 0x5556
-mavg3_loop:
-    ldr     r0, [r6], #4
-    ldr     r1, [r7]
-    @ low bytes of each 16-bit lane (byte 0 and byte 2)
-    and     r3, r0, r2
-    and     r12, r1, r2
-    add     r12, r12, r12
-    add     r12, r12, r3
-    add     r12, r12, r8
-    uxth    r3, r12
-    lsr     r12, r12, #16
-    mul     r3, r3, r9
-    mul     r12, r12, r9
-    lsr     r3, r3, #16
-    lsr     r12, r12, #16
-    and     r3, r3, #0xFF
-    and     r12, r12, #0xFF
-    orr     r3, r3, r12, lsl #16
-    @ high bytes of each 16-bit lane (byte 1 and byte 3)
-    lsr     r0, r0, #8
-    lsr     r1, r1, #8
-    and     r0, r0, r2
-    and     r1, r1, r2
-    add     r1, r1, r1
-    add     r1, r1, r0
-    add     r1, r1, r8
-    uxth    r0, r1
-    lsr     r1, r1, #16
-    mul     r0, r0, r9
-    mul     r1, r1, r9
-    lsr     r0, r0, #16
-    lsr     r1, r1, #16
-    and     r0, r0, #0xFF
-    and     r1, r1, #0xFF
-    orr     r0, r0, r1, lsl #16
-    orr     r0, r3, r0, lsl #8
-    str     r0, [r7], #4
-    subs    r11, r11, #4
-    bne     mavg3_loop
-    b       blend_done
-
-    @ divisor 4: (3*acc + new + 2) / 4, per byte
-mavg4:
-    LDA     r2, 0x00FF00FF
-    LDA     r8, 0x00020002
-    LDA     r9, 0xFFFCFFFC
-mavg4_loop:
-    ldr     r0, [r6], #4
-    ldr     r1, [r7]
-    @ low bytes of each 16-bit lane (byte 0 and byte 2)
-    and     r3, r0, r2
-    and     r12, r1, r2
-    add     r5, r12, r12
-    add     r12, r12, r5
-    add     r12, r12, r3
-    add     r12, r12, r8
-    and     r12, r12, r9
-    lsr     r12, r12, #2
-    and     r3, r12, #0xFF
-    lsr     r12, r12, #16
-    and     r12, r12, #0xFF
-    orr     r3, r3, r12, lsl #16
-    @ high bytes of each 16-bit lane (byte 1 and byte 3)
-    lsr     r0, r0, #8
-    lsr     r1, r1, #8
-    and     r0, r0, r2
-    and     r1, r1, r2
-    add     r5, r1, r1
-    add     r1, r1, r5
-    add     r1, r1, r0
-    add     r1, r1, r8
-    and     r1, r1, r9
-    lsr     r1, r1, #2
-    and     r0, r1, #0xFF
-    lsr     r1, r1, #16
-    and     r1, r1, #0xFF
-    orr     r0, r0, r1, lsl #16
-    orr     r0, r3, r0, lsl #8
-    str     r0, [r7], #4
-    subs    r11, r11, #4
-    bne     mavg4_loop
-    b       blend_done
-
-m_bright:
-    ldr     r6, [r4, #S_SRC]
-    ldr     r7, [r4, #S_ACC]
-    LDA     r11, SIZE
-    LDA     r2, 0x00FF00FF
-mbright:
-    ldr     r0, [r6], #4
-    ldr     r1, [r7]
-    and     r3, r0, r2
-    and     r12, r1, r2
-    usub8   r0, r3, r12
-    sel     r3, r3, r12
-    ldr     r0, [r6, #-4]
-    ldr     r1, [r7]
-    lsr     r0, r0, #8
-    lsr     r1, r1, #8
-    and     r0, r0, r2
-    and     r1, r1, r2
-    add     r0, r0, r1
-    LDA     r12, 0x00010001
-    add     r0, r0, r12
-    lsr     r0, r0, #1
-    and     r0, r0, r2
-    lsl     r0, r0, #8
-    orr     r0, r0, r3
-    str     r0, [r7], #4
-    subs    r11, r11, #4
-    bne     mbright
-    b       blend_done
-
-m_darkest:
-    ldr     r6, [r4, #S_SRC]
-    ldr     r7, [r4, #S_ACC]
-    LDA     r11, SIZE
-    LDA     r2, 0x00FF00FF
-mdark:
-    ldr     r0, [r6], #4
-    ldr     r1, [r7]
-    and     r3, r0, r2
-    and     r12, r1, r2
-    usub8   r0, r3, r12
-    sel     r3, r12, r3
-    ldr     r0, [r6, #-4]
-    ldr     r1, [r7]
-    lsr     r0, r0, #8
-    lsr     r1, r1, #8
-    and     r0, r0, r2
-    and     r1, r1, r2
-    add     r0, r0, r1
-    LDA     r12, 0x00010001
-    add     r0, r0, r12
-    lsr     r0, r0, #1
-    and     r0, r0, r2
-    lsl     r0, r0, #8
-    orr     r0, r0, r3
-    str     r0, [r7], #4
-    subs    r11, r11, #4
-    bne     mdark
-    @ falls through to blend_done
-
-blend_done:
-    ldr     r5, [r4, #S_MERGE]
-    add     r5, r5, #1
-    str     r5, [r4, #S_MERGE]
+    bne     aa_fail
+aa_ok:
+    mov     r0, #1
+    b       aa_out
+aa_fail:
+    mov     r0, #0
+aa_out:
+    pop     {r4-r10, lr}
+    bx      lr
 
 after_blend:
     ldr     r9, [r4, #S_SEL_COUNT]
@@ -849,191 +1017,25 @@ after_blend:
     blt     next_target
 
 encode:
-    @ no U/V swap: the playback source already matches the encoder's chroma order
-    @ (the swap was a net chroma inversion for this full-res source)
-
-    @ 0x34 encoder descriptor at sp+0x50
-    add     r6, sp, #0x50
-    mov     r3, #0
-    str     r3, [r6, #0x00]
-    str     r3, [r6, #0x04]
-    ldr     r5, [r4, #S_ACC]
-    str     r5, [r6, #0x08]
-    LDA     r5, ENCW
-    str     r5, [r6, #0x0C]
-    str     r5, [r6, #0x1C]
-    LDA     r5, ENCH
-    str     r5, [r6, #0x10]
-    str     r5, [r6, #0x20]
-    str     r3, [r6, #0x14]
-    str     r3, [r6, #0x18]
-    LDA     r5, SIZE
-    str     r5, [r6, #0x24]
-    str     r3, [r6, #0x28]
-    str     r3, [r6, #0x2C]
-    LDA     r5, OUTBUF
-    str     r5, [r6, #0x30]
-
-    @ status at sp+0x88
-    add     r7, sp, #0x88
-    str     r3, [r7]
-    str     r3, [r7, #4]
-
-    @ encoder setup
-    LDA     r12, F_MGR
-    blx     r12
-    str     r0, [sp, #0xD0]
-    cmp     r0, #0
-    beq     merge_error
-    LDA     r12, F_OBJ
-    blx     r12
-    str     r0, [sp, #0xD4]
-    cmp     r0, #0
-    beq     merge_error
-    ldr     r0, [sp, #0xD0]
-    ldr     r1, [sp, #0xD4]
-    mov     r2, #0x50
-    LDA     r12, F_NEWCOMP
-    blx     r12
-    ldr     r0, [sp, #0xD0]
-    ldr     r0, [r0, #0x10]
-    str     r0, [sp, #0xD8]
-    cmp     r0, #0
-    beq     merge_error
-    add     r0, sp, #0x00
-    ldr     r1, [sp, #0xD4]
-    LDA     r12, F_DESC50
-    blx     r12
-    ldr     r0, [sp, #0xD0]
-    LDA     r12, F_SIZE
-    blx     r12
-    ldr     r0, [sp, #0xD8]
-    add     r1, sp, #0x50
-    LDA     r12, F_CORE1
-    blx     r12
-    ldr     r0, [sp, #0xD8]
-    add     r1, sp, #0x50
-    add     r2, sp, #0x88
-    LDA     r12, F_CORE2
-    blx     r12
-    str     r0, [r4, #S_ENCS]
-    ldr     r3, [sp, #0x8C]         @ encoder output size
-    str     r3, [r4, #S_OUTSIZE]
-    LDA     r3, OUTBUF
-    str     r3, [r4, #S_OUT]
-    cmp     r0, #0
-    bne     merge_error
-    ldr     r3, [r4, #S_OUTSIZE]
-    cmp     r3, #0
-    beq     merge_error
-    LDA     r0, SIZE
-    cmp     r3, r0
-    bhi     merge_error             @ never read past OUTBUF
-
-    @ write \DCIM\110SIGMA\FPnnnnnn.JPG.  The retry loop increments the
-    @ six-digit number before the first open, so a fresh merge opens FP000001
-    @ and a collision retries FP000002.. inside the 12-try budget.
-    adr     r1, mpath
-    str     r1, [sp, #0xDC]
-    mov     r9, #12
-mw_retry:
-    ldr     r1, [sp, #0xDC]
-    add     r2, r1, #22             @ last digit
-    mov     r3, #6
-mw_inc:
-    ldrb    r0, [r2]
-    cmp     r0, #0x39
-    bne     mw_inc1
-    mov     r0, #0x30
-    strb    r0, [r2], #-1
-    subs    r3, r3, #1
-    bne     mw_inc
-    b       mw_go
-mw_inc1:
-    add     r0, r0, #1
-    strb    r0, [r2]
-mw_go:
-    @ publish the numeric file number (not ASCII) for the C UI's place[]
-    @ formatter: parse digits 17..22 with multiply-by-ten, no division.
-    mov     r0, #0
-    mov     r3, #17
-mw_num:
-    ldrb    r5, [r1, r3]
-    sub     r5, r5, #0x30
-    add     r0, r0, r0, lsl #2      @ n*5
-    add     r0, r0, r0              @ n*10
-    add     r0, r0, r5
-    add     r3, r3, #1
-    cmp     r3, #23
-    bne     mw_num
-    str     r0, [r4, #S_FILENO]
-
-    @ zero the file object at sp+0x90
-    mov     r0, #0
-    add     r2, sp, #0x90
-    mov     r3, #16
-mw_zero:
-    str     r0, [r2], #4
-    subs    r3, r3, #1
-    bne     mw_zero
-
-    LDA     r12, F_FMGR
-    blx     r12
-    mov     r1, #0
-    LDA     r12, F_VOL
-    blx     r12
-    mov     r5, r0
-
-    add     r7, sp, #0x90
-    mov     r0, r7
-    mov     r1, r5
-    LDA     r12, F_CTOR
-    blx     r12
-
-    mov     r0, r7
-    ldr     r1, [sp, #0xDC]
-    LDA     r2, 0x402
-    LDA     r12, F_OPEN
-    blx     r12
-    cmp     r0, #0
-    bne     mw_opened
-
-    mov     r0, r7
-    mov     r1, #2
-    LDA     r12, F_DTOR
-    blx     r12
-    subs    r9, r9, #1
-    bne     mw_retry
-    b       merge_error
-
-mw_opened:
-    mov     r0, r7
+    @ The encoder and the writer are the shared routines the task path will use
+    @ too: encode_to(acc, OUTBUF) publishes S_OUT/S_OUTSIZE/S_ENCS, write_output
+    @ publishes S_FILENO and owns the FP-name retry.
+    ldr     r0, [r4, #S_ACC]
     LDA     r1, OUTBUF
-    ldr     r2, [r4, #S_OUTSIZE]
-    LDA     r12, F_WRITE
-    blx     r12
-    mov     r10, r0
-    mov     r0, r7
-    mov     r1, #2
-    LDA     r12, F_DTOR
-    blx     r12
-    cmp     r10, #0
+    bl      encode_to
+    cmp     r0, #0
+    beq     merge_error
+    ldr     r0, [r4, #S_OUT]
+    ldr     r1, [r4, #S_OUTSIZE]
+    bl      write_output
+    cmp     r0, #0
     beq     merge_error
 
     @ free the 49 MB accumulator so the playback task keeps its memory
-    ldr     r0, [r4, #S_HANDLE]
-    cmp     r0, #0
-    beq     free_done
-    ldr     r1, [r4, #S_ACC]
-    cmp     r1, #0
-    beq     free_clear
-    LDA     r12, F_FREE
-    blx     r12
-free_clear:
-    mov     r0, #0
-    str     r0, [r4, #S_HANDLE]
-    str     r0, [r4, #S_ACC]
-free_done:
+    mov     r0, r4
+    mov     r1, #S_HANDLE
+    mov     r2, #S_ACC
+    bl      buf_free
     mov     r5, #3                  @ done
     str     r5, [r4, #S_STATE]
     b       merge_resume
@@ -1086,19 +1088,10 @@ pj_dir:
 
 merge_error:
     @ free any accumulator before reporting the error
-    ldr     r0, [r4, #S_HANDLE]
-    cmp     r0, #0
-    beq     err_free_done
-    ldr     r1, [r4, #S_ACC]
-    cmp     r1, #0
-    beq     err_free_clear
-    LDA     r12, F_FREE
-    blx     r12
-err_free_clear:
-    mov     r0, #0
-    str     r0, [r4, #S_HANDLE]
-    str     r0, [r4, #S_ACC]
-err_free_done:
+    mov     r0, r4
+    mov     r1, #S_HANDLE
+    mov     r2, #S_ACC
+    bl      buf_free
     mov     r5, #4                  @ error
     str     r5, [r4, #S_STATE]
 
@@ -1110,6 +1103,826 @@ merge_resume:
     LDA     r12, SITE_MERGE + 8
     bx      r12
 merge_end:
+
+/* ------------------------------------------------------- shared routines */
+/* One implementation of the merge engine, callable from the playback body now
+ * and from the parked task in Phase B2.  All of them are leaf-level firmware
+ * callers except alloc_acc; they preserve r4-r11 (and so the caller's slot and
+ * frame base), and they never touch the state machine. */
+
+/* buf_alloc(type, size) -> r0 = handle, r1 = ptr.  F_ALLOC(type) then
+ * F_GET(handle, size, 0x1000, 0, 0, 0): 0/0 when the allocator refuses, the
+ * live handle with ptr 0 when the mapping fails (the error path frees it).
+ * The task uses type 9 for work+acc and type 0xB for the JPEG source buffer,
+ * the file-buffer class stillPlay uses, so the type-9 pool never carries it. */
+buf_alloc:
+    push    {r4-r6, lr}
+    mov     r4, r0                  @ type
+    mov     r5, r1                  @ size
+    LDA     r12, F_ALLOC
+    blx     r12
+    cmp     r0, #0
+    beq     ba_fail
+    mov     r6, r0                  @ handle
+    sub     sp, sp, #8
+    mov     r3, #0
+    str     r3, [sp]
+    str     r3, [sp, #4]
+    mov     r0, r6
+    mov     r1, r5
+    LDA     r2, 0x1000
+    LDA     r12, F_GET
+    blx     r12
+    add     sp, sp, #8
+    cmp     r0, #0
+    beq     ba_noptr
+    mov     r1, r0                  @ ptr
+    mov     r0, r6                  @ handle
+    b       ba_out
+ba_noptr:
+    mov     r1, #0
+    mov     r0, r6
+    b       ba_out
+ba_fail:
+    mov     r0, #0
+    mov     r1, #0
+ba_out:
+    pop     {r4-r6, lr}
+    bx      lr
+
+/* buf_free(slot, hoff, poff): F_FREE of the pair at slot+hoff (handle) and
+ * slot+poff (ptr) with the v0.8.1 convention, then zero both fields.  A zero
+ * handle means nothing was allocated and the fields are left alone (the hook's
+ * old skip).  Taking the offsets lets the legacy S_HANDLE/S_ACC pair and the
+ * task's S_T_ACCH/S_T_ACC pair share this one implementation. */
+buf_free:
+    ldr     r3, [r0, r1]
+    cmp     r3, #0
+    beq     bfree_out
+    push    {r4-r6, lr}
+    mov     r4, r0                  @ slot
+    mov     r5, r1                  @ handle offset
+    mov     r6, r2                  @ ptr offset
+    ldr     r2, [r4, r6]
+    cmp     r2, #0
+    beq     bfree_clear
+    mov     r0, r3
+    mov     r1, r2
+    LDA     r12, F_FREE
+    blx     r12
+bfree_clear:
+    mov     r0, #0
+    str     r0, [r4, r5]
+    str     r0, [r4, r6]
+    pop     {r4-r6, lr}
+bfree_out:
+    bx      lr
+
+/* read_jpeg(path, buf, cap) -> length or 0.  The loader's read_file_obj
+ * discipline: file manager/volume, ctor, mode-1 open, size, read, then
+ * F_CLOSE -> F_DTOR(2) on every path after the open succeeded, and F_DTOR only
+ * when the open failed.  Closing is what releases the card handle for the next
+ * sequential frame read.  F_SIZE returns lo in r0 and hi in r1; both checked. */
+read_jpeg:
+    push    {r4-r8, lr}
+    sub     sp, sp, #0x48
+    mov     r4, r0                  @ path
+    mov     r5, r1                  @ buf
+    mov     r6, r2                  @ cap
+    mov     r7, sp                  @ 0x40 file object
+
+    mov     r0, #0
+    mov     r1, r7
+    mov     r2, #16
+rj_zero:
+    str     r0, [r1], #4
+    subs    r2, r2, #1
+    bne     rj_zero
+
+    LDA     r12, F_FILE_MGR
+    blx     r12
+    cmp     r0, #0
+    beq     rj_fail
+    mov     r1, #0
+    LDA     r12, F_VOLUME
+    blx     r12
+    cmp     r0, #0
+    beq     rj_fail
+    mov     r8, r0                  @ volume
+
+    mov     r0, r7
+    mov     r1, r8
+    LDA     r12, F_CTOR
+    blx     r12
+
+    mov     r0, r7
+    mov     r1, r4
+    mov     r2, #1
+    LDA     r12, F_OPEN
+    blx     r12
+    cmp     r0, #0
+    beq     rj_dtor                 @ open failed: dtor only (read_file_obj)
+
+    mov     r0, r7
+    LDA     r12, F_FSIZE
+    blx     r12
+    cmp     r1, #0                  @ size hi must be 0
+    bne     rj_close
+    cmp     r0, #0
+    beq     rj_close
+    cmp     r0, r6                  @ 0 < len <= cap; over-cap is its own code
+    bhi     rj_big
+    mov     r8, r0                  @ length
+
+    mov     r0, r7
+    mov     r1, r5
+    mov     r2, r8
+    mov     r3, #0
+    LDA     r12, F_READ
+    blx     r12
+    cmp     r0, #0
+    beq     rj_close
+
+    ldrh    r0, [r5]
+    LDA     r1, 0xD8FF              @ SOI FF D8, little-endian halfword
+    cmp     r0, r1
+    bne     rj_close
+
+    mov     r0, r7
+    LDA     r12, F_CLOSE
+    blx     r12                     @ release the handle before the next frame
+    mov     r0, r7
+    mov     r1, #2
+    LDA     r12, F_DTOR
+    blx     r12
+    mov     r0, r8
+    b       rj_out
+
+rj_big:
+    @ the file exists but is larger than the caller's buffer: -1, so the task
+    @ can report a size rejection instead of an open/read failure
+    mov     r0, r7
+    LDA     r12, F_CLOSE
+    blx     r12
+    mov     r0, r7
+    mov     r1, #2
+    LDA     r12, F_DTOR
+    blx     r12
+    mvn     r0, #0                  @ -1
+    b       rj_out
+
+rj_close:
+    mov     r0, r7
+    LDA     r12, F_CLOSE
+    blx     r12
+rj_dtor:
+    mov     r0, r7
+    mov     r1, #2
+    LDA     r12, F_DTOR
+    blx     r12
+rj_fail:
+    mov     r0, #0
+rj_out:
+    add     sp, sp, #0x48
+    pop     {r4-r8, lr}
+    bx      lr
+
+/* decode_jpeg(src, dest) -> 1 on a 6000x4000 hardware decode, else 0.  The
+ * sdp2_probe.S pool guard, in-place Sigpro object, W/H check at both field
+ * pairs, and 0xC042EC18.  The 0x50 Sigpro object is claimed from the OpNew pool
+ * with F_POOL per decode and released once through F_SIGDTOR on every return
+ * path after the allocation: the pool holds only 8 cells, so a leaked claim
+ * exhausts it on the 9th frame and the next F_POOL returns NULL, which
+ * fatal-halts inside the firmware.  The stock decode frees the previous object
+ * the same way, and F_DCOMP does not allocate the handler, so a fresh
+ * allocate/free per decode is the correct lifecycle (no caching). */
+decode_jpeg:
+    push    {r4-r8, lr}
+    sub     sp, sp, #0x28
+    mov     r4, r0                  @ src
+    mov     r5, r1                  @ dest
+    mov     r7, #0                  @ 1 once the Sigpro object is live
+
+    LDA     r0, POOL_GLOB
+    ldr     r0, [r0]
+    cmp     r0, #0
+    beq     dj_fail
+    ldr     r1, [r0]
+    cmp     r1, #0
+    beq     dj_fail
+    ldr     r2, [r1, #0x0C]
+    cmp     r2, #0
+    beq     dj_fail
+
+    @ template {0, 0, src, 0, 0x50, 0, 0}
+    mov     r0, #0
+    str     r0, [sp, #0x00]
+    str     r0, [sp, #0x04]
+    str     r4, [sp, #0x08]
+    str     r0, [sp, #0x0C]
+    mov     r0, #0x50
+    str     r0, [sp, #0x10]
+    mov     r0, #0
+    str     r0, [sp, #0x14]
+    str     r0, [sp, #0x18]
+
+    mov     r0, #0x50
+    LDA     r12, F_POOL
+    blx     r12
+    cmp     r0, #0
+    beq     dj_fail
+    mov     r6, r0                  @ Sigpro object
+    mov     r7, #1                  @ from here every exit releases it
+
+    mov     r0, r6
+    mov     r1, sp
+    LDA     r12, F_DCOMP
+    blx     r12
+
+    ldr     r0, [r6, #0x00]
+    LDA     r1, 6000
+    cmp     r0, r1
+    bne     dj_fail
+    ldr     r0, [r6, #0x04]
+    LDA     r1, 4000
+    cmp     r0, r1
+    bne     dj_fail
+    ldr     r0, [r6, #0x1C]
+    LDA     r1, 6000
+    cmp     r0, r1
+    bne     dj_fail
+    ldr     r0, [r6, #0x20]
+    LDA     r1, 4000
+    cmp     r0, r1
+    bne     dj_fail
+
+    mov     r0, r6
+    mov     r1, r5
+    LDA     r12, F_DECODE
+    blx     r12
+    cmp     r0, #1
+    bne     dj_fail
+    mov     r8, #1
+    b       dj_release
+dj_fail:
+    mov     r8, #0
+dj_release:
+    @ F_SIGDTOR(obj, 3): return the 0x50 block to the OpNew pool exactly once.
+    @ Skipped when F_POOL itself returned 0 (the firmware fatal-halts inside the
+    @ call; there is no object to release).  r8 holds the result across the call.
+    cmp     r7, #0
+    beq     dj_out
+    mov     r0, r6
+    mov     r1, #3
+    LDA     r12, F_SIGDTOR
+    blx     r12
+dj_out:
+    mov     r0, r8
+    add     sp, sp, #0x28
+    pop     {r4-r8, lr}
+    bx      lr
+
+/* copy_frame(src, dst): the 48 MB frame copy, 32 bytes per iteration. */
+copy_frame:
+    push    {r4-r10, lr}
+    LDA     r12, COPYBLK
+cf_loop:
+    ldmia   r0!, {r3, r4, r5, r6, r7, r8, r9, r10}
+    stmia   r1!, {r3, r4, r5, r6, r7, r8, r9, r10}
+    subs    r12, r12, #1
+    bne     cf_loop
+    pop     {r4-r10, lr}
+    bx      lr
+
+/* blend_frame(blend, k, src, acc) -> 0/1.  The four pixel loops are unchanged;
+ * average divides by k+1 (2..4), matching the incremental accumulator. */
+blend_frame:
+    push    {r4-r11, lr}
+    mov     r4, r0                  @ blend
+    mov     r5, r1                  @ k
+    mov     r6, r2                  @ src cursor
+    mov     r7, r3                  @ acc cursor
+    LDA     r11, SIZE
+    cmp     r4, #1
+    beq     bf_average
+    cmp     r4, #2
+    beq     bf_bright
+    cmp     r4, #3
+    beq     bf_darkest
+    b       bf_add
+
+    @ add: Y saturating add, U/V average
+bf_add:
+    LDA     r2, 0x00FF00FF
+bf_add_loop:
+    ldr     r0, [r6], #4
+    ldr     r1, [r7]
+    and     r3, r0, r2
+    and     r12, r1, r2
+    add     r3, r3, r12
+    usat16  r3, #8, r3
+    and     r3, r3, r2
+    lsr     r0, r0, #8
+    lsr     r1, r1, #8
+    and     r0, r0, r2
+    and     r1, r1, r2
+    add     r0, r0, r1
+    LDA     r12, 0x00010001
+    add     r0, r0, r12
+    lsr     r0, r0, #1
+    and     r0, r0, r2
+    lsl     r0, r0, #8
+    orr     r0, r0, r3
+    str     r0, [r7], #4
+    subs    r11, r11, #4
+    bne     bf_add_loop
+    b       bf_ok
+
+    @ equal N-frame mean, divisor k+1: 2, 3 or 4, per 8-bit component.
+bf_average:
+    add     r5, r5, #1              @ divisor = k+1
+    cmp     r5, #2
+    beq     bf_avg2
+    cmp     r5, #3
+    beq     bf_avg3
+    cmp     r5, #4
+    beq     bf_avg4
+    b       bf_fail
+
+    @ divisor 2: unchanged 2-frame mean (shift)
+bf_avg2:
+    LDA     r2, 0xFEFEFEFE
+    LDA     r3, 0x01010101
+bf_avg2_loop:
+    ldr     r0, [r6], #4
+    ldr     r1, [r7]
+    mov     r8, r0
+    mov     r12, r1
+    and     r0, r0, r2
+    and     r1, r1, r2
+    lsr     r0, r0, #1
+    lsr     r1, r1, #1
+    add     r0, r0, r1
+    and     r8, r8, r12
+    and     r8, r8, r3
+    add     r0, r0, r8
+    str     r0, [r7], #4
+    subs    r11, r11, #4
+    bne     bf_avg2_loop
+    b       bf_ok
+
+    @ divisor 3: (2*acc + new + 1) / 3 via reciprocal 0x5556, per byte
+bf_avg3:
+    LDA     r2, 0x00FF00FF
+    LDA     r8, 0x00010001
+    LDA     r9, 0x5556
+bf_avg3_loop:
+    ldr     r0, [r6], #4
+    ldr     r1, [r7]
+    @ low bytes of each 16-bit lane (byte 0 and byte 2)
+    and     r3, r0, r2
+    and     r12, r1, r2
+    add     r12, r12, r12
+    add     r12, r12, r3
+    add     r12, r12, r8
+    uxth    r3, r12
+    lsr     r12, r12, #16
+    mul     r3, r3, r9
+    mul     r12, r12, r9
+    lsr     r3, r3, #16
+    lsr     r12, r12, #16
+    and     r3, r3, #0xFF
+    and     r12, r12, #0xFF
+    orr     r3, r3, r12, lsl #16
+    @ high bytes of each 16-bit lane (byte 1 and byte 3)
+    lsr     r0, r0, #8
+    lsr     r1, r1, #8
+    and     r0, r0, r2
+    and     r1, r1, r2
+    add     r1, r1, r1
+    add     r1, r1, r0
+    add     r1, r1, r8
+    uxth    r0, r1
+    lsr     r1, r1, #16
+    mul     r0, r0, r9
+    mul     r1, r1, r9
+    lsr     r0, r0, #16
+    lsr     r1, r1, #16
+    and     r0, r0, #0xFF
+    and     r1, r1, #0xFF
+    orr     r0, r0, r1, lsl #16
+    orr     r0, r3, r0, lsl #8
+    str     r0, [r7], #4
+    subs    r11, r11, #4
+    bne     bf_avg3_loop
+    b       bf_ok
+
+    @ divisor 4: (3*acc + new + 2) / 4, per byte
+bf_avg4:
+    LDA     r2, 0x00FF00FF
+    LDA     r8, 0x00020002
+    LDA     r9, 0xFFFCFFFC
+bf_avg4_loop:
+    ldr     r0, [r6], #4
+    ldr     r1, [r7]
+    @ low bytes of each 16-bit lane (byte 0 and byte 2)
+    and     r3, r0, r2
+    and     r12, r1, r2
+    add     r5, r12, r12
+    add     r12, r12, r5
+    add     r12, r12, r3
+    add     r12, r12, r8
+    and     r12, r12, r9
+    lsr     r12, r12, #2
+    and     r3, r12, #0xFF
+    lsr     r12, r12, #16
+    and     r12, r12, #0xFF
+    orr     r3, r3, r12, lsl #16
+    @ high bytes of each 16-bit lane (byte 1 and byte 3)
+    lsr     r0, r0, #8
+    lsr     r1, r1, #8
+    and     r0, r0, r2
+    and     r1, r1, r2
+    add     r5, r1, r1
+    add     r1, r1, r5
+    add     r1, r1, r0
+    add     r1, r1, r8
+    and     r1, r1, r9
+    lsr     r1, r1, #2
+    and     r0, r1, #0xFF
+    lsr     r1, r1, #16
+    and     r1, r1, #0xFF
+    orr     r0, r0, r1, lsl #16
+    orr     r0, r3, r0, lsl #8
+    str     r0, [r7], #4
+    subs    r11, r11, #4
+    bne     bf_avg4_loop
+    b       bf_ok
+
+bf_bright:
+    LDA     r2, 0x00FF00FF
+bf_bright_loop:
+    ldr     r0, [r6], #4
+    ldr     r1, [r7]
+    and     r3, r0, r2
+    and     r12, r1, r2
+    usub8   r0, r3, r12
+    sel     r3, r3, r12
+    ldr     r0, [r6, #-4]
+    ldr     r1, [r7]
+    lsr     r0, r0, #8
+    lsr     r1, r1, #8
+    and     r0, r0, r2
+    and     r1, r1, r2
+    add     r0, r0, r1
+    LDA     r12, 0x00010001
+    add     r0, r0, r12
+    lsr     r0, r0, #1
+    and     r0, r0, r2
+    lsl     r0, r0, #8
+    orr     r0, r0, r3
+    str     r0, [r7], #4
+    subs    r11, r11, #4
+    bne     bf_bright_loop
+    b       bf_ok
+
+bf_darkest:
+    LDA     r2, 0x00FF00FF
+bf_dark_loop:
+    ldr     r0, [r6], #4
+    ldr     r1, [r7]
+    and     r3, r0, r2
+    and     r12, r1, r2
+    usub8   r0, r3, r12
+    sel     r3, r12, r3
+    ldr     r0, [r6, #-4]
+    ldr     r1, [r7]
+    lsr     r0, r0, #8
+    lsr     r1, r1, #8
+    and     r0, r0, r2
+    and     r1, r1, r2
+    add     r0, r0, r1
+    LDA     r12, 0x00010001
+    add     r0, r0, r12
+    lsr     r0, r0, #1
+    and     r0, r0, r2
+    lsl     r0, r0, #8
+    orr     r0, r0, r3
+    str     r0, [r7], #4
+    subs    r11, r11, #4
+    bne     bf_dark_loop
+
+bf_ok:
+    mov     r0, #1
+    b       bf_out
+bf_fail:
+    mov     r0, #0
+bf_out:
+    pop     {r4-r11, lr}
+    bx      lr
+
+/* encode_to(acc, dst) -> 1 on success.  The existing 0x34 descriptor + status
+ * chain, with OUTBUF replaced by dst; publishes S_ENCS, S_OUTSIZE and S_OUT. */
+encode_to:
+    push    {r4-r10, lr}
+    sub     sp, sp, #0xE0
+    mov     r5, r0                  @ acc
+    mov     r6, r1                  @ dst
+
+    @ 0x34 encoder descriptor at sp+0x50
+    add     r7, sp, #0x50
+    mov     r3, #0
+    str     r3, [r7, #0x00]
+    str     r3, [r7, #0x04]
+    str     r5, [r7, #0x08]
+    LDA     r5, ENCW
+    str     r5, [r7, #0x0C]
+    str     r5, [r7, #0x1C]
+    LDA     r5, ENCH
+    str     r5, [r7, #0x10]
+    str     r5, [r7, #0x20]
+    str     r3, [r7, #0x14]
+    str     r3, [r7, #0x18]
+    LDA     r5, SIZE
+    str     r5, [r7, #0x24]
+    str     r3, [r7, #0x28]
+    str     r3, [r7, #0x2C]
+    str     r6, [r7, #0x30]
+
+    @ status at sp+0x88
+    add     r8, sp, #0x88
+    str     r3, [r8]
+    str     r3, [r8, #4]
+
+    LDA     r12, F_MGR
+    blx     r12
+    str     r0, [sp, #0xD0]
+    cmp     r0, #0
+    beq     et_fail
+    LDA     r12, F_OBJ
+    blx     r12
+    str     r0, [sp, #0xD4]
+    cmp     r0, #0
+    beq     et_fail
+    ldr     r0, [sp, #0xD0]
+    ldr     r1, [sp, #0xD4]
+    mov     r2, #0x50
+    LDA     r12, F_NEWCOMP
+    blx     r12
+    ldr     r0, [sp, #0xD0]
+    ldr     r0, [r0, #0x10]
+    str     r0, [sp, #0xD8]
+    cmp     r0, #0
+    beq     et_fail
+    add     r0, sp, #0x00
+    ldr     r1, [sp, #0xD4]
+    LDA     r12, F_DESC50
+    blx     r12
+    ldr     r0, [sp, #0xD0]
+    LDA     r12, F_SIZE
+    blx     r12
+    ldr     r0, [sp, #0xD8]
+    add     r1, sp, #0x50
+    LDA     r12, F_CORE1
+    blx     r12
+    ldr     r0, [sp, #0xD8]
+    add     r1, sp, #0x50
+    add     r2, sp, #0x88
+    LDA     r12, F_CORE2
+    blx     r12
+
+    SLOT_BASE r4, et_anchor, r3
+    str     r0, [r4, #S_ENCS]
+    ldr     r3, [sp, #0x8C]         @ encoder output size
+    str     r3, [r4, #S_OUTSIZE]
+    str     r6, [r4, #S_OUT]
+    cmp     r0, #0
+    bne     et_fail
+    cmp     r3, #0
+    beq     et_fail
+    LDA     r0, SIZE
+    cmp     r3, r0
+    bhi     et_fail                 @ never read past dst
+    mov     r0, #1
+    b       et_out
+et_fail:
+    mov     r0, #0
+et_out:
+    add     sp, sp, #0xE0
+    pop     {r4-r10, lr}
+    bx      lr
+
+/* write_output(src, size) -> 1 on a written file.  The persisted mpath is
+ * incremented before the first open (FP000001), retries up to FILE_TRIES on a
+ * collision, and publishes the numeric name to S_FILENO. */
+write_output:
+    push    {r4-r11, lr}
+    sub     sp, sp, #0x44
+    mov     r5, r0                  @ src
+    mov     r6, r1                  @ size
+    mov     r7, sp                  @ 0x40 file object
+    SLOT_BASE r4, wo_anchor, r3
+    adr     r8, wo_path
+wo_path:
+    LDA     r3, mpath - wo_path
+    add     r8, r8, r3
+    LDA     r9, FILE_TRIES
+
+wo_retry:
+    @ increment the six digits, last digit first, before the first open
+    add     r2, r8, #22
+    mov     r3, #6
+wo_inc:
+    ldrb    r0, [r2]
+    cmp     r0, #0x39
+    bne     wo_inc1
+    mov     r0, #0x30
+    strb    r0, [r2], #-1
+    subs    r3, r3, #1
+    bne     wo_inc
+    b       wo_go
+wo_inc1:
+    add     r0, r0, #1
+    strb    r0, [r2]
+wo_go:
+    @ publish the numeric number (not ASCII): digits 17..22, no division
+    mov     r0, #0
+    mov     r3, #17
+wo_num:
+    ldrb    r1, [r8, r3]
+    sub     r1, r1, #0x30
+    add     r0, r0, r0, lsl #2      @ n*5
+    add     r0, r0, r0              @ n*10
+    add     r0, r0, r1
+    add     r3, r3, #1
+    cmp     r3, #23
+    bne     wo_num
+    str     r0, [r4, #S_FILENO]
+
+    @ zero the file object, ctor, then create-open; retry on collision
+    mov     r0, #0
+    mov     r2, r7
+    mov     r3, #16
+wo_zero:
+    str     r0, [r2], #4
+    subs    r3, r3, #1
+    bne     wo_zero
+
+    mov     r0, r7
+    mov     r1, #1                  @ f_ctor(obj, DRIVE_SD)
+    LDA     r12, F_CTOR
+    blx     r12
+
+    mov     r0, r7
+    mov     r1, r8
+    LDA     r2, 0x402               @ create; fails when the file exists
+    LDA     r12, F_OPEN
+    blx     r12
+    cmp     r0, #0
+    bne     wo_opened
+
+    mov     r0, r7
+    mov     r1, #2
+    LDA     r12, F_DTOR
+    blx     r12
+    subs    r9, r9, #1
+    bne     wo_retry
+    b       wo_fail
+
+wo_opened:
+    mov     r0, r7
+    mov     r1, r5
+    mov     r2, r6
+    LDA     r12, F_WRITE
+    blx     r12
+    mov     r10, r0
+    mov     r0, r7
+    mov     r1, #2
+    LDA     r12, F_DTOR
+    blx     r12
+    cmp     r10, #0
+    beq     wo_fail
+    mov     r0, #1
+    b       wo_out
+wo_fail:
+    mov     r0, #0
+wo_out:
+    add     sp, sp, #0x44
+    pop     {r4-r11, lr}
+    bx      lr
+
+/* path_num(num, dst) -> dst.  Six zero-padded digits from the place table into
+ * a copy of the FP path template; no division.  The task path (Phase B2) uses
+ * it to build the source name from a ring number. */
+path_num:
+    push    {r4-r7, lr}
+    mov     r4, r0                  @ num
+    mov     r5, r1                  @ dst
+    LDA     r2, 999999
+    cmp     r4, r2
+    movhi   r4, r2
+
+    adr     r2, pn_path
+pn_path:
+    LDA     r3, mpath - pn_path
+    add     r2, r2, r3
+    mov     r3, #7                  @ 28-byte template incl. NUL
+pn_copy:
+    ldr     r0, [r2], #4
+    str     r0, [r5], #4
+    subs    r3, r3, #1
+    bne     pn_copy
+
+    adr     r2, pn_place_a
+pn_place_a:
+    LDA     r3, pn_place - pn_place_a
+    add     r2, r2, r3
+    add     r6, r1, #17             @ first digit
+    mov     r7, #6
+pn_digit:
+    ldr     r3, [r2], #4
+    mov     r0, #0
+pn_sub:
+    cmp     r4, r3
+    blo     pn_store
+    sub     r4, r4, r3
+    add     r0, r0, #1
+    b       pn_sub
+pn_store:
+    add     r0, r0, #0x30
+    strb    r0, [r6], #1
+    subs    r7, r7, #1
+    bne     pn_digit
+    mov     r0, r1
+    pop     {r4-r7, lr}
+    bx      lr
+
+/* The task has no GUI progress post: it only publishes S_T_PROG and the C's
+ * page tick posts the visible bar, so no GUI setter runs on the task thread. */
+
+/* task_free_all(slot): free the task's acc, work and jpeg pairs, each live one
+ * once.  buf_free takes the field offsets so the legacy S_HANDLE/S_ACC pair is
+ * never touched. */
+task_free_all:
+    push    {r4, lr}
+    mov     r4, r0
+    mov     r0, r4
+    mov     r1, #S_T_ACCH
+    mov     r2, #S_T_ACC
+    bl      buf_free
+    mov     r0, r4
+    mov     r1, #S_T_WORKH
+    mov     r2, #S_T_WORK
+    bl      buf_free
+    mov     r0, r4
+    mov     r1, #S_T_JPEGH
+    mov     r2, #S_T_JPEG
+    bl      buf_free
+    pop     {r4, lr}
+    bx      lr
+
+/* task_text(offset): copy task_texts[offset] into the C's completion buffer at
+ * slot[0xB4] (the pointer the C publishes; absent is a no-op). */
+task_text:
+    push    {r4, r5, lr}
+    mov     r4, r0
+    SLOT_BASE r5, ttext_anchor, r3
+    ldr     r2, [r5, #S_TEXT_PTR]
+    cmp     r2, #0
+    beq     tt_out
+    adr     r1, tt_data_a
+tt_data_a:
+    LDA     r3, task_texts - tt_data_a
+    add     r1, r1, r3
+    add     r1, r1, r4
+tt_copy:
+    ldrb    r0, [r1], #1
+    strb    r0, [r2], #1
+    cmp     r0, #0
+    bne     tt_copy
+tt_out:
+    pop     {r4, r5, lr}
+    bx      lr
+
+/* task_fail(slot, err, text): free every live task buffer, publish the error
+ * text and code, and set state 4.  The C's tick sees state 4 and shows the
+ * text; the task itself posts nothing to the GUI. */
+task_fail:
+    push    {r4-r6, lr}
+    mov     r4, r0
+    mov     r5, r1
+    mov     r6, r2
+    mov     r0, r4
+    bl      task_free_all
+    mov     r0, r6
+    bl      task_text
+    str     r5, [r4, #S_T_ERR]
+    dmb     sy
+    mov     r0, #4
+    str     r0, [r4, #S_STATE]
+    dmb     sy
+    pop     {r4-r6, lr}
+    bx      lr
 
 /* ------------------------------------------------------------- fopen body */
 .balign 4
@@ -1124,8 +1937,10 @@ fopen_start:
     beq     fopen_resume
     push    {r6-r11}                @ 24 bytes keeps the stack 8-byte aligned
 
-    adr     r7, fopen_start
-    add     r7, r7, #(SLOT_OFF - FOPEN_OFF)
+    adr     r7, fopen_anchor
+fopen_anchor:
+    LDA     r3, SLOT_OFF - (fopen_anchor - body_start)
+    add     r7, r7, r3
     ldmia   r7, {r11, r12}          @ r11 = magic, r12 = capture count
     LDA     r3, MAGIC
     cmp     r11, r3
@@ -1189,7 +2004,58 @@ fopen_resume:
 .balign 4
 mpath:
     .asciz "\\DCIM\\110SIGMA\\FP000000.JPG"
-    .balign 4
+.balign 4
+pn_place:
+    .word   100000, 10000, 1000, 100, 10, 1
+/* The task's own path buffer (never mpath: the playback body owns that one). */
+.balign 4
+task_path:
+    .space  28
+.balign 4
+task_texts:
+txt_badreq:    .asciz "Bad request"
+txt_openfail:  .asciz "Open/Read failed"
+txt_decfail:   .asciz "Decode failed"
+txt_blendfail: .asciz "Blend failed"
+txt_encfail:   .asciz "Encode failed"
+txt_wrfail:    .asciz "Write failed"
+txt_allocfail: .asciz "Alloc failed"
+txt_merged:    .asciz "Merged"
+txt_badsize:   .asciz "Bad size"
+.if (txt_badreq - task_texts) != TT_BADREQ
+.error "TT_BADREQ offset"
+.endif
+.if (txt_openfail - task_texts) != TT_OPEN
+.error "TT_OPEN offset"
+.endif
+.if (txt_decfail - task_texts) != TT_DECODE
+.error "TT_DECODE offset"
+.endif
+.if (txt_blendfail - task_texts) != TT_BLEND
+.error "TT_BLEND offset"
+.endif
+.if (txt_encfail - task_texts) != TT_ENCODE
+.error "TT_ENCODE offset"
+.endif
+.if (txt_wrfail - task_texts) != TT_WRITE
+.error "TT_WRITE offset"
+.endif
+.if (txt_allocfail - task_texts) != TT_ALLOC
+.error "TT_ALLOC offset"
+.endif
+.if (txt_merged - task_texts) != TT_MERGED
+.error "TT_MERGED offset"
+.endif
+.if (txt_badsize - task_texts) != TT_BADSIZE
+.error "TT_BADSIZE offset"
+.endif
+/* progress_percent[N][k+1]: N=2 40/90, N=3 30/60/90, N=4 25/50/75/90. */
+.balign 4
+prog_base:
+    .word   0, 2, 5
+prog_tab:
+    .byte   40, 90, 30, 60, 90, 25, 50, 75, 90
+.balign 4
 body_end:
 
 .equ BODY_SIZE, body_end - body_start

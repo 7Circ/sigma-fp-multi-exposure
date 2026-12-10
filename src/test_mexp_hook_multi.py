@@ -11,6 +11,8 @@ the pending target.
   * N=2/3/4 average math, N=2/3/4 add/brightest/darkest (max 4 selected)
   * add/brightest/darkest pixel math at N=2/4 (Y and chroma lanes checked separately)
   * duplicate-decode dedupe, consumed/exhausted handling, guard errors
+  * resource handling: one F_FREE(handle) on success/error/stale not_merging,
+    S_ACC/S_HANDLE zeroed, no second free after DONE, no F_CLOSE
 """
 
 import pathlib
@@ -59,6 +61,8 @@ S_RETRIES, S_LAST_FP, S_ENTRY_DONE = 0xA0, 0xA4, 0xA8
 S_CONSUMED, S_MSG = 0xAC, 0xBC
 MSG_BYTES = 0xBC
 MSG_WORDS = MSG_BYTES // 4
+OUTBUF = 0x52E01000
+HANDLE = 0x5A000000  # a nonzero session-allocator handle inside ACC's range
 
 # firmware helpers, stubbed at scratch pages
 F_ALLOC, F_GET, F_FREE = 0xC001CF78, 0xC001D038, 0xC001D2B8
@@ -67,7 +71,7 @@ F_DESC50, F_SIZE = 0xC0380FB0, 0xC0424180
 F_CORE1, F_CORE2 = 0xC042E920, 0xC042EC90
 F_FMGR, F_VOL = 0xC0444658, 0xC0444698
 F_CTOR, F_OPEN, F_WRITE = 0xC0365E90, 0xC0365FB0, 0xC03660E8
-F_DTOR = 0xC0365ED0
+F_CLOSE, F_DTOR = 0xC0366020, 0xC0365ED0
 
 MANAGER = 0xC3620000
 OBJ = 0xC3620100
@@ -126,6 +130,8 @@ class Machine:
         self.opens = []  # path cstrings passed to F_OPEN
         self.open_results = []  # queued F_OPEN return values (0 fails)
         self.open_default = 1
+        self.frees = []  # r0 (handle) passed to F_FREE
+        self.closes = []  # the hook must never close the file object
         self.mu.hook_add(UC_HOOK_CODE, self._hook)
 
     def _read_cstr(self, addr, limit=128):
@@ -151,6 +157,11 @@ class Machine:
             mu.reg_write(UC_ARM_REG_PC, mu.reg_read(UC_ARM_REG_LR))
         elif addr == F_WRITE:
             self.writes.append(mu.reg_read(UC_ARM_REG_R1))
+        elif addr == F_FREE:
+            # record the handle, then run the stub (returns 0)
+            self.frees.append(mu.reg_read(UC_ARM_REG_R0))
+        elif addr == F_CLOSE:
+            self.closes.append(mu.reg_read(UC_ARM_REG_R0))
 
     def w(self, addr, value):
         self.mu.mem_write(addr, struct.pack("<I", value))
@@ -206,6 +217,7 @@ def setup_encoder(m):
     m.stub(F_CTOR, [0xE12FFF1E])
     m.stub(F_OPEN, [0xE12FFF1E])  # bx lr: the code hook returns with r0 set
     m.stub_ret(F_WRITE, 1)
+    m.stub(F_CLOSE, [0xE12FFF1E])  # never called: the hook only dtors
     m.stub(F_DTOR, [0xE12FFF1E])
     m.w(MANAGER + 0x10, OBJ + 0x100)
 
@@ -213,7 +225,7 @@ def setup_encoder(m):
 class Case:
     """One fresh machine with an encoder stub and a prepared selection."""
 
-    def __init__(self, fps, blend=0, state=5, size=0x20, last=None, count=1):
+    def __init__(self, fps, blend=0, state=5, size=0x20, last=None, count=1, handle=0):
         self.size = size
         defines = [f"SIZE=0x{size:X}", f"COPYBLK=0x{size // 32:X}"]
         self.m = m = Machine(defines, size)
@@ -223,7 +235,7 @@ class Case:
             (S_BLEND, blend),
             (S_STATE, state),
             (S_ACC, ACC),
-            (S_HANDLE, 0),
+            (S_HANDLE, handle),
             (S_MERGE, 0),
             (S_LASTDEST, 0),
             (S_ENTRY_DONE, 0),
@@ -304,21 +316,23 @@ def test_layout():
     blob = assemble(SRC, ["SIZE=0x20", "COPYBLK=1"])
     syms = symbols(SRC, ["SIZE=0x20", "COPYBLK=1"])
     body_size = syms["body_end"] - syms["body_start"]
-    assert equ("SLOT_OFF") == 0xDA0, hex(equ("SLOT_OFF"))
-    assert equ("SLOT_WORDS") == 0x60
+    assert equ("SLOT_OFF") == 0x2000, hex(equ("SLOT_OFF"))
+    assert equ("SLOT_WORDS") == 0x80
     assert equ("HOOK_BSS_OFF") == 0x1000
     assert equ("S_MSG") == 0xBC
     assert equ("S_BLEND") == 0x14
     assert equ("S_SEL_COUNT") == 0x70
     assert equ("S_SEL_FP") == 0x74
-    assert body_size <= 0xD80, hex(body_size)
-    assert equ("HOOK_BSS_OFF") + equ("SLOT_OFF") + equ("SLOT_WORDS") * 4 <= 0x2000
+    assert body_size <= 0x1FE0, hex(body_size)
+    assert syms["task_entry"] == syms["body_start"]
+    assert equ("HOOK_BSS_OFF") + equ("SLOT_OFF") + equ("SLOT_WORDS") * 4 <= 0x4000
+    assert equ("FILE_TRIES") == 1000, equ("FILE_TRIES")
     assert "msg_next" not in syms
     assert "pb_resolve" not in syms
     assert equ("S_MSG") % 4 == 0
     assert equ("S_MSG") + MSG_BYTES <= equ("SLOT_WORDS") * 4
     assert blob
-    print(f"multi: layout ok, body {body_size} B (<= 0xD80)")
+    print(f"multi: layout ok, body {body_size} B (<= 0x1FE0)")
 
 
 def test_entry_blend():
@@ -485,6 +499,7 @@ def run_blend(fps, blend, words):
     assert (c.state, c.merge) == (3, n), (blend, c.state, c.merge)
     assert len(c.m.posts) == n - 1, (blend, len(c.m.posts))
     assert len(c.m.writes) == 1, (blend, len(c.m.writes))
+    assert c.m.closes == [], c.m.closes
     assert c.m.slot_r(S_CONSUMED) == (1 << n) - 1, hex(c.m.slot_r(S_CONSUMED))
     return c
 
@@ -729,6 +744,7 @@ def run_two_frame_merge(path=None):
     c.transform(1, byte=1)
     c.run()
     assert (c.state, c.merge) == (3, 2), (c.state, c.merge)
+    assert c.m.closes == [], c.m.closes
     return c
 
 
@@ -754,7 +770,26 @@ def test_output_name_collision():
         r"\DCIM\110SIGMA\FP000002.JPG",
     ], c.m.opens
     assert c.m.slot_r(S_FILENO) == 2, hex(c.m.slot_r(S_FILENO))
+    assert c.m.closes == [], c.m.closes
     print("multi: collision -> FP000002.JPG, S_FILENO = 2")
+
+
+def test_output_name_many_collisions():
+    # Twelve consecutive collisions exhaust the card's FP000001..FP000012; the
+    # loop must keep going (1000-try budget) and open FP000013.
+    c = Case([2001, 2002], blend=0, last=2001)
+    c.m.open_results = [0] * 12
+    c.transform(0, byte=1)
+    c.run()
+    c.transform(1, byte=1)
+    c.run()
+    assert (c.state, c.merge) == (3, 2), (c.state, c.merge)
+    expected = [rf"\DCIM\110SIGMA\FP{i:06d}.JPG" for i in range(1, 14)]
+    assert c.m.opens == expected, c.m.opens
+    assert c.m.slot_r(S_FILENO) == 13, hex(c.m.slot_r(S_FILENO))
+    assert c.m.writes == [OUTBUF], [hex(a) for a in c.m.writes]
+    assert c.m.closes == [], c.m.closes
+    print("multi: 12 collisions -> FP000001..FP000013, S_FILENO = 13")
 
 
 def test_output_name_six_digits():
@@ -767,6 +802,127 @@ def test_output_name_six_digits():
     assert c.m.opens == [r"\DCIM\110SIGMA\FP000100.JPG"], c.m.opens
     assert c.m.slot_r(S_FILENO) == 100, hex(c.m.slot_r(S_FILENO))
     print("multi: FP123455 parse and FP000099 -> FP000100 carry")
+
+
+def rearm(c, handle=HANDLE):
+    """Reset the merge slot to a fresh arming, keeping the same body/mpath."""
+    m = c.m
+    for off, value in (
+        (S_BLEND, 0),
+        (S_STATE, 5),
+        (S_ACC, ACC),
+        (S_HANDLE, handle),
+        (S_MERGE, 0),
+        (S_LASTDEST, 0),
+        (S_ENTRY_DONE, 0),
+        (S_JUMPING, 0),
+        (S_CONSUMED, 0),
+        (S_RETRIES, 0),
+        (S_COUNT, 1),
+    ):
+        m.slot_w(off, value)
+    m.slot_w(S_RING, 2001)
+
+
+def test_output_name_continuity():
+    """Same machine: a second merge continues past the first output number.
+
+    mpath lives in the body and is incremented in place, so after a merge that
+    opened FP000001 the next merge must open FP000002, not restart at
+    FP000001.  Two captures are merged twice on one hook body.
+    """
+    c = Case([2001, 2002], blend=0, last=2001, handle=HANDLE)
+    c.transform(0, byte=1)
+    c.run()
+    c.transform(1, byte=1)
+    c.run()
+    assert (c.state, c.merge) == (3, 2), (c.state, c.merge)
+    assert c.m.opens == [r"\DCIM\110SIGMA\FP000001.JPG"], c.m.opens
+
+    rearm(c)
+    c.transform(0, byte=1)
+    c.run()
+    assert (c.state, c.merge) == (2, 1), (c.state, c.merge)
+    c.transform(1, byte=1)
+    c.run()
+    assert (c.state, c.merge) == (3, 2), (c.state, c.merge)
+    assert c.m.opens == [
+        r"\DCIM\110SIGMA\FP000001.JPG",
+        r"\DCIM\110SIGMA\FP000002.JPG",
+    ], c.m.opens
+    assert c.m.slot_r(S_FILENO) == 2, hex(c.m.slot_r(S_FILENO))
+    assert c.m.writes == [OUTBUF, OUTBUF], [hex(a) for a in c.m.writes]
+    assert c.m.frees == [HANDLE, HANDLE], [hex(h) for h in c.m.frees]
+    assert c.m.closes == [], c.m.closes
+    print("multi: same machine second merge -> FP000002, S_FILENO = 2")
+
+
+def test_success_frees():
+    """The successful write path frees the accumulator and clears the slot.
+
+    S_HANDLE is nonzero as it is on the camera after alloc_acc, so the hook
+    must F_FREE exactly once (with that handle), then zero S_ACC/S_HANDLE and
+    publish state 3.  The file object is only destroyed, never closed.
+    """
+    c = Case([2001, 2002], blend=0, last=2001, handle=HANDLE)
+    c.transform(0, byte=1)
+    c.run()
+    c.transform(1, byte=1)
+    c.run()
+    assert (c.state, c.merge) == (3, 2), (c.state, c.merge)
+    assert c.m.frees == [HANDLE], [hex(h) for h in c.m.frees]
+    assert c.m.slot_r(S_ACC) == 0, hex(c.m.slot_r(S_ACC))
+    assert c.m.slot_r(S_HANDLE) == 0, hex(c.m.slot_r(S_HANDLE))
+    assert c.m.opens == [r"\DCIM\110SIGMA\FP000001.JPG"], c.m.opens
+    assert c.m.writes == [OUTBUF], [hex(a) for a in c.m.writes]
+    assert c.m.closes == [], c.m.closes
+    print("multi: merge success -> one F_FREE(handle), S_ACC/S_HANDLE zeroed")
+
+
+def test_error_frees():
+    """A merge error with a live handle frees it and zeroes S_ACC/S_HANDLE."""
+    c = Case([2001], blend=0, handle=HANDLE)  # one selection -> guard error
+    c.transform(0, byte=1)
+    c.run()
+    assert c.state == 4, c.state
+    assert c.m.frees == [HANDLE], [hex(h) for h in c.m.frees]
+    assert c.m.slot_r(S_ACC) == 0, hex(c.m.slot_r(S_ACC))
+    assert c.m.slot_r(S_HANDLE) == 0, hex(c.m.slot_r(S_HANDLE))
+    assert c.m.posts == [] and c.m.writes == [] and c.m.opens == []
+    assert c.m.closes == [], c.m.closes
+    print("multi: merge error -> one F_FREE(handle), S_ACC/S_HANDLE zeroed")
+
+
+def test_not_merging_frees_stale():
+    """A transform outside a merge frees a handle left by an aborted merge."""
+    c = Case([2001, 2002], state=3, last=2001, handle=HANDLE)
+    c.transform(0)
+    c.run()
+    assert c.state == 3, c.state
+    assert c.m.frees == [HANDLE], [hex(h) for h in c.m.frees]
+    assert c.m.slot_r(S_ACC) == 0, hex(c.m.slot_r(S_ACC))
+    assert c.m.slot_r(S_HANDLE) == 0, hex(c.m.slot_r(S_HANDLE))
+    assert c.m.posts == [] and c.m.writes == [] and c.m.opens == []
+    print("multi: not_merging -> stale handle freed once, slot cleared")
+
+
+def test_done_does_not_free_again():
+    """After state 3 the handle is gone, so a later transform frees nothing."""
+    c = Case([2001, 2002], blend=0, last=2001, handle=HANDLE)
+    c.transform(0, byte=1)
+    c.run()
+    c.transform(1, byte=1)
+    c.run()
+    assert (c.state, c.merge) == (3, 2), (c.state, c.merge)
+    assert c.m.frees == [HANDLE], [hex(h) for h in c.m.frees]
+
+    c.transform(2)  # playback keeps transforming after DONE
+    c.run()
+    assert c.state == 3, c.state
+    assert c.m.frees == [HANDLE], [hex(h) for h in c.m.frees]
+    assert c.m.slot_r(S_ACC) == 0 and c.m.slot_r(S_HANDLE) == 0
+    assert len(c.m.posts) == 1 and len(c.m.writes) == 1, (c.m.posts, c.m.writes)
+    print("multi: post-DONE transform does not free again")
 
 
 def main():
@@ -788,7 +944,13 @@ def main():
     test_errors()
     test_output_name()
     test_output_name_collision()
+    test_output_name_many_collisions()
     test_output_name_six_digits()
+    test_output_name_continuity()
+    test_success_frees()
+    test_error_frees()
+    test_not_merging_frees_stale()
+    test_done_does_not_free_again()
     print("hook multi: all merge-state tests passed")
 
 

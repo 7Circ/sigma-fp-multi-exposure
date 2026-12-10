@@ -1,10 +1,5 @@
 # Multi Exposure v0.3 — Full-Resolution Integration Plan
 
-> **Packaging note (v0.8.0):** this file is the historical v0.3 integration
-> plan. The shipped v0.8.0 output path is `\DCIM\110SIGMA\FPnnnnnn.JPG`
-> (first `FP000001`); the `MULTI_xxxx.JPG` references below are the original
-> plan text and are kept for history.
-
 Status: **plan only**. No product code has been changed. All camera work for this
 plan was read-only (state, sites, slot, memory reads); no hooks were installed.
 

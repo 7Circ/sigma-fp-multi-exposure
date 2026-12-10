@@ -40,11 +40,11 @@ except ImportError:
     sys.exit("needs unicorn")
 
 SRC = HERE / "src" / "mexp_hook_sup.S"
-BIN = HERE / "out" / "MultiExposure_v0.8.1.BIN"
+BIN = HERE / "out" / "MultiExposure_v0.9.0.BIN"
 BUILD_H = HERE / "out" / "mexp_build.h"
 HOOK_INSTALL_OFF = 0x4000  # the combined file holds the hook install entry here
 HOOK_BSS_OFF = 0x1000  # body = block + align8(file_len) + HOOK_BSS_OFF
-BSS = 0x2000
+BSS = 0x4000
 FILE_LEN = 0x8000  # fake FSB4 payload length used by the install test
 BLOCK = 0xC0740000  # combined block base
 BODY = BLOCK + FILE_LEN + HOOK_BSS_OFF  # BLOCK + 0x9000
@@ -107,9 +107,10 @@ def main():
     # Shared layout (spec section 1) and the block-BSS body/slot window.
     assert install_off == 0
     assert body_off > 0, hex(body_off)
-    assert slot_off == 0xDA0, hex(slot_off)
-    assert slot_words == 0x60, slot_words
-    assert body_size <= slot_off - 0x20 == 0xD80, hex(body_size)
+    assert slot_off == 0x2000, hex(slot_off)
+    assert slot_words == 0x80, slot_words
+    assert body_size <= slot_off - 0x20 == 0x1FE0, hex(body_size)
+    assert syms["task_entry"] == body_off, "task_entry must be body_start"
     assert equ("HOOK_BSS_OFF") == HOOK_BSS_OFF, hex(equ("HOOK_BSS_OFF"))
     assert HOOK_BSS_OFF + slot_off + slot_bytes <= BSS, (
         hex(HOOK_BSS_OFF + slot_off + slot_bytes),
@@ -187,7 +188,7 @@ def main():
         0x34425346,  # FSB4
         48,
         FILE_LEN,
-        0xA000,  # block_size
+        0xC000,  # block_size = align_up(file_len + BSS, 64)
         0,  # entry
         0x5058454D,  # "MEXP"
         2,  # version
@@ -235,11 +236,12 @@ def main():
 
     install()
 
+    count_off = syms["count_start"] - body_off
     merge_off = syms["merge_start"] - body_off
     fopen_off = syms["fopen_start"] - body_off
     assert mu.reg_read(UC_ARM_REG_R0) == BODY, hex(mu.reg_read(UC_ARM_REG_R0))
     site = struct.unpack("<II", mu.mem_read(SITE_COUNT, 8))
-    assert site == (0xE51FF004, BODY), [hex(x) for x in site]
+    assert site == (0xE51FF004, BODY + count_off), [hex(x) for x in site]
     site = struct.unpack("<II", mu.mem_read(SITE_MERGE, 8))
     assert site == (0xE51FF004, BODY + merge_off), [hex(x) for x in site]
     site = struct.unpack("<II", mu.mem_read(SITE_FOPEN, 8))
@@ -286,7 +288,7 @@ def main():
     )
     assert struct.unpack("<I", mu.mem_read(src0, 4))[0] == 0x5A5A5A5A
     site = struct.unpack("<II", mu.mem_read(SITE_COUNT, 8))
-    assert site == (0xE51FF004, BODY), [hex(x) for x in site]
+    assert site == (0xE51FF004, BODY + count_off), [hex(x) for x in site]
 
     # ---- count body: dimensions + a file pointer that must not be dereferenced
     job = bytearray(0x2000)

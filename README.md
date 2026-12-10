@@ -5,21 +5,32 @@
 </p>
 <p align="center"><a href="https://buymeacoffee.com/nocrustflavor">buymeacoffee.com/nocrustflavor</a></p>
 
-# Multi Exposure for SIGMA fp — v0.8.1 (one BIN)
+# Multi Exposure for SIGMA fp — v0.9.0 (one BIN)
 
 All-in-camera multi-exposure merging for the **SIGMA fp**: take 2–4 stills,
-pick frames on the camera, choose **Add / Average / Brightest / Darkest**, press
-**Play** once, and the camera blends them in RAM and writes a new JPEG. No PC
-merge, no flash writes, no settings/PROM changes.
+pick frames on the camera, choose **Add / Average / Brightest / Darkest**, and
+press **Merge**. A parked resident task blends them in RAM and writes a new
+JPEG while the menu stays live — **no Playback step**. No PC merge, no flash
+writes, no settings/PROM changes.
 
-> **v0.8.1 release note (2026-12-07):** fixes the resident hook install failing
-> when other fpSup modules consume the shared loader cave. v0.8.1 copies the
-> hook into the sup's **own block BSS** instead of calling `cave_alloc`, so it
-> installs alongside the full sup set. Camera-verified with the full sup set
-> plus USB-Shell: sites patched, `hook_present=1`, captures counted, Select
-> listed the frames, and merge wrote a merged image. **Remove
-> `\fpSup\MultiExposure_v0.8.0.BIN` before installing v0.8.1** — only one
-> Multi Exposure sup may load.
+> **v0.9.0 release note (2026-12-10; full camera matrix validated):** the
+> Select All row is gone. **FT_MEPS** now shows the newest four captures in
+> rows 1–4 (row 5 is retired and hidden), selects every visible frame with a
+> known FP number by default whenever the capture window changes, and lets
+> **keys 1–4** toggle a row. A merge is automatic right after 2–4 captures —
+> **Merge also runs the auto-selection**, so you do not need to visit the
+> picker. On/Off + Blend still persist in `\fpSup\MEXP.CFG`, and **Merge still
+> runs entirely from the menu** with live status/progress and no Playback, and
+> the **lazy post-merge re-arm** lets you keep shooting after a merge with no
+> Reset or reboot (error state 4 still needs Reset). The final build passed the
+> full camera matrix on a physical SIGMA fp Ver.5.02 on 2026-12-10: 10 merges in
+> one boot with 2/3/4 frames and all four blends (Add/Average/Brightest/
+> Darkest), the lazy post-merge re-arm flow, MEXP.CFG persistence across battery
+> pulls, the off-page timer and warm re-entry, and the footer progress bar, with
+> no freeze. The 4-frame merge keeps the camera unresponsive for about 15-17 s
+> while it decodes and encodes; wait up to 60 s and do not pull the battery.
+> Remove `\fpSup\MultiExposure_v0.9.0.BIN` and all older Multi Exposure sups
+> before installing v0.9.0 — only one Multi Exposure sup may load.
 
 > **Firmware warning:** SIGMA fp **Ver.5.02 only**. This is for the **fp**, not
 > the **fp L**. It is an unofficial community tool, not affiliated with or
@@ -27,18 +38,21 @@ merge, no flash writes, no settings/PROM changes.
 
 ## Quick start — one BIN
 
-**This is the v0.8.1 release.**
+**This is the v0.9.0 release.**
 
 Latest release: <https://github.com/7Circ/sigma-fp-multi-exposure/releases/latest>
 
-1. Download [`MultiExposure_v0.8.1.BIN`](bin/MultiExposure_v0.8.1.BIN).
+1. Download [`MultiExposure_v0.9.0.BIN`](bin/MultiExposure_v0.9.0.BIN).
 2. Add it with the fpSup card composer (**Add a .BIN**), or copy it to
    `\fpSup\` on an existing fpSup Loader v4 card.
 3. Insert the card and boot with **USB unplugged**.
-4. Open **fpSup → Multi Exposure → Multi Exposure On**.
+4. Open **fpSup → Multi Exposure** and **press the Multi Exposure row once**
+   (single-press toggle; no popup). Status becomes **Armed**.
 5. Take **2–4 stills** at the same exposure.
-6. **Select** → toggle 2–4 frames with **OK**, then **MENU** to return.
-7. **Merge** → footer **Play to merge** → press **Play once**.
+6. **Merge**. The merge starts immediately from the menu; the newest 2–4 frames
+   are selected automatically, status shows **Developing k/N**, then
+   **Merged**, and the footer shows **Saved FPnnnnnn.JPG**. No Playback step.
+   Visiting **Select** is optional: rows 1–4 toggle with **OK**.
 
 This project provides only the sup BIN. It does **not** include or redistribute
 the fpSup loader, menu data, or card files. The fpSup environment is a
@@ -49,17 +63,17 @@ There is **no UI-copy step**. The FT4S page pack is embedded in the FSB4 sup.
 
 ## Using the fpSup card composer
 
-`MultiExposure_v0.8.1.BIN` is one combined **FSB4** sup:
+`MultiExposure_v0.9.0.BIN` is one combined **FSB4** sup:
 
 - C UI/config body;
 - resident capture/merge hook;
 - embedded **FT4S** page pack.
 
-Use **Add a .BIN** in the composer with `MultiExposure_v0.8.1.BIN`. The
+Use **Add a .BIN** in the composer with `MultiExposure_v0.9.0.BIN`. The
 composer accepts it directly. There is no separate UI file to add or rename.
 
 1. Open <https://ijigen.github.io/fpSup/tools/card-composer/>.
-2. Use **Add a .BIN** and select `MultiExposure_v0.8.1.BIN`.
+2. Use **Add a .BIN** and select `MultiExposure_v0.9.0.BIN`.
 3. Download the generated card from the composer and copy its contents to your
    fpSup card.
 4. Boot with the card inserted and USB unplugged.
@@ -71,11 +85,11 @@ that project. This repository distributes only the sup BIN.
 
 The only file this project installs is:
 
-- `\fpSup\MultiExposure_v0.8.1.BIN`
+- `\fpSup\MultiExposure_v0.9.0.BIN`
 
-There is **no** `\fpSup\UI\MultiExposure_v0.8.1.BIN` to copy.
+There is **no** `\fpSup\UI\MultiExposure_v0.9.0.BIN` to copy.
 
-The page pack is at file offset `0x4F00` inside the sup. The C installs it from
+The page pack is at file offset `0x58C0` inside the sup. The C installs it from
 the loader's cached block. If the embedded install ever fails, the C falls back
 to reading `\fpSup\UI\<sup basename>.BIN`; the emergency split build uses that
 path by design.
@@ -87,18 +101,24 @@ one Multi Exposure sup can load.
 
 1. Open **fpSup → Multi Exposure**.
 2. Page 1 order: **Multi Exposure / Merge / Select / Blend / Status**.
-3. Set **Multi Exposure = On**. Status becomes **Armed**.
+3. **Press the Multi Exposure row once**. It toggles On immediately (no
+   Off/On popup). Status becomes **Armed**.
 4. Take **2–4** separate stills at the same exposure. Status becomes
    **Captured n**.
-5. **Select**: OK toggles frames; MENU returns. At most **4** frames can be
-   selected; the fifth toggle is ignored.
+5. **Select** (optional): **FT_MEPS** rows 1–4 are the newest four captures and
+   are selected by default; row 5 is retired and hidden. **OK / keys 1–4**
+   toggle a row, and pressing **MENU** returns. An empty picker keeps a visible
+   **No frames** row so MENU stays reachable. **Merge runs the same
+   auto-selection**, so you can skip this step.
 6. **Blend** opens the four-row **Blend mode** page:
    **Add / Average / Brightest / Darkest**. Right/OK picks and the page
    auto-returns. The page is blocked while a merge is running.
-7. **Merge** → footer **Play to merge** → press **Play once**.
-8. Status shows **Developing k/N**, then **Merged**. The footer shows
-   **Saved FPnnnnnn.JPG**.
-9. **Reset** is page 2 (Reset only).
+7. **Merge**: the parked task starts at once — there is no "Play to merge"
+   step and no Playback. Status shows **Developing k/N**, then **Merged**. The
+   footer shows **Saved FPnnnnnn.JPG**. If the task could not start, the footer
+   falls back to **Play to merge** and pressing Play once runs the
+   camera-confirmed Play flow.
+8. **Reset** is page 2 (Reset only).
 
 ### Output, playback, and numbering
 
@@ -108,34 +128,49 @@ one Multi Exposure sup can load.
   **FP000002** (and so on).
 - Sources `FP*.JPG` are read-only and kept.
 - Merged files do **not** advance the camera's capture counter.
-- The camera builds its playback file list at boot. A new merge may not appear
-  in an already-open playback view. **Reboot the camera or reinsert the card**
-  and open playback again. The merged file is the newest file, so it appears at
-  the **END** of the list.
+- The menu-only flow never enters Playback. To review a merged file, the camera
+  builds its playback file list at boot, so a new merge may not appear in an
+  already-open playback view. **Reboot the camera or reinsert the card** and
+  open playback again. The merged file is the newest file, so it appears at the
+  **END** of the list.
+- **Stock Playback S1 hazard:** exiting Playback with the half shutter
+  (**S1**) can freeze the custom page beneath and require a battery pull. Leave
+  Playback with **Play**, or stay in the menu. The menu-only flow avoids
+  Playback entirely; the fallback Play flow must also exit with Play, not S1.
 - The camera's own next capture number is separate from the low numbers used by
   merged output.
 
+### Settings persistence
+
+On/Off and Blend are saved in `\fpSup\MEXP.CFG`, a 20-byte binary file the BIN
+creates on first boot. It is **not** part of the download and needs no manual
+copy. The sup reads it at boot, writes it when you toggle, pick a blend or
+press Reset, and falls back to the RAM defaults (Off, Average) if the card
+read/write fails. Delete `\fpSup\MEXP.CFG` to reset the defaults; the BIN
+recreates it on the next boot.
+
 ## Downloads, files, and hashes
+
+The release ships **two assets**: the single sup BIN and its checksum manifest.
 
 | Download / file | Size / type | Notes |
 |---|---:|---|
-| [`bin/MultiExposure_v0.8.1.BIN`](bin/MultiExposure_v0.8.1.BIN) | 242,168 B | one-BIN product |
-| [`SHA256SUMS`](SHA256SUMS) | 95 B | the one BIN hash |
+| [`bin/MultiExposure_v0.9.0.BIN`](bin/MultiExposure_v0.9.0.BIN) | 239,648 B | one-BIN product (release asset) |
+| [`SHA256SUMS`](SHA256SUMS) | manifest | hashes for the files in this tree (release asset) |
 | [`src/`](src/) | optional | project source in this repository |
 
 Exact BIN SHA-256:
 
 ```text
-ca18fed9fa08519213dc43d4f3c8ba0362fdc9a3bba074a4aa536ae7d9a4ad74  MultiExposure_v0.8.1.BIN
+8a7877a891d014ddebc1ac1b8224a7419204e170076082d4ce2df940579207cd  MultiExposure_v0.9.0.BIN
 ```
 
-The internal build/test pack is `MultiExposure_v0.8.1_UI.BIN` (221,940 B,
-SHA-256 `ee7074a11f6b91502d1c2102fc3e4eaa11c390f11e3db5ef40b632da1a995b21`).
-It is embedded by the build and is **not** distributed: it is not in `bin/`
-and not listed in `SHA256SUMS`.
-
-`SHA256SUMS` covers only `bin/MultiExposure_v0.8.1.BIN`. No other files are
-shipped.
+The FT4S page pack is embedded inside the single BIN, so there is nothing else
+to download or copy. The `MultiExposure_v0.9.0_UI.BIN` (216,927 B, internal FT4S
+pack) and `MultiExposure_v0.9.0_split.BIN` (22,680 B, no-pack split fallback)
+are **dev-only build artifacts**, kept in the development tree (`out/`) for
+testing — they are **not** release assets and are not shipped here. `src/` is
+optional source and is not a release asset.
 
 ## How it works / research
 
@@ -149,10 +184,10 @@ inside `\fpSup`.
 
 Two formats are involved:
 
-- **FSB4 sup** — executable/config data. `MultiExposure_v0.8.1.BIN` is one
+- **FSB4 sup** — executable/config data. `MultiExposure_v0.9.0.BIN` is one
   combined FSB4 sup carrying the C UI/config body, the resident ARM hook, and
   the FT4S page pack.
-- **FT4S page pack** — UI page data. In v0.8.1 it is embedded in the sup and
+- **FT4S page pack** — UI page data. In v0.9.0 it is embedded in the sup and
   installed from the loader block. The split fallback still reads it from
   `\fpSup\UI\<sup basename>.BIN`.
 
@@ -160,21 +195,21 @@ The FT4S pack is **not** a sup.
 
 ### Single-BIN layout
 
-The v0.8.1 file is 242,168 bytes:
+The v0.9.0 product file is 239,648 bytes:
 
 | Field | Value |
 |---|---|
 | FSB4 header | 48 bytes |
 | C UI/config body | `.text` from `0x30`, padded to `0x4000` |
 | Hook install entry | `0x4000` |
-| Resident hook body | follows the install entry |
-| FT4S pack | `0x4F00`, 221,940 bytes |
-| `file_len` | `0x3B1F8` |
-| Loader `block` | `0x3D200` (~250 KB) |
+| Resident hook body | `0x1658` bytes (5720), follows the install entry |
+| FT4S pack | `0x58C0`, 216,927 bytes (160 variables) |
+| `file_len` | `0x3A820` |
+| Loader `block` | `0x3E840` (~250 KB) |
 
-`block` is `file_len + 0x2000` BSS, rounded to 64 bytes. The loader allocates
+`block` is `file_len + 0x4000` BSS, rounded to 64 bytes. The loader allocates
 that block from its boot heap, rounds it to cache lines, and adds two guard
-lines before publishing it. The `0x3D200` allocation is the ~250 KB note: the
+lines before publishing it. The `0x3E840` allocation is the ~250 KB note: the
 whole sup, embedded pack, and `struct me_state` BSS fit in one loaded block.
 
 <details>
@@ -205,13 +240,13 @@ and registers pages.
 If the embedded install fails, the C falls back to:
 
 ```text
-ui_path(\fpSup\MultiExposure_v0.8.1.BIN)
-  -> \fpSup\UI\MultiExposure_v0.8.1.BIN
+ui_path(\fpSup\MultiExposure_v0.9.0.BIN)
+  -> \fpSup\UI\MultiExposure_v0.9.0.BIN
   -> fpui_read()
   -> fpui_install()
 ```
 
-The `--no-embed` build writes `MultiExposure_v0.8.1_split.BIN` with a zero pack
+The `--no-embed` build writes `MultiExposure_v0.9.0_split.BIN` with a zero pack
 size, so it always uses that file path. The split build is the emergency
 fallback; the release ships the embedded one.
 
@@ -231,9 +266,9 @@ lookup.
 - C UI/config body: `.text` at `0x30`, padded to `0x4000`.
 - ARM hook install entry: file offset `0x4000`.
 - Hook body source follows the install entry.
-- FT4S pack follows the hook file at `0x4F00`.
+- FT4S pack follows the hook file at `0x58C0`.
 - `file_len` covers the C body, hook, and pack.
-- `block_size` is `file_len + 0x2000` BSS, rounded up.
+- `block_size` is `file_len + 0x4000` BSS, rounded up.
 - `struct me_state` lives in the first `0x1000` of the BSS after the file.
 
 The install entry:
@@ -241,7 +276,7 @@ The install entry:
 1. Validates the three stock Ver.5.02 hook sites.
 2. Computes this block's body at `block + align8(file_len) + 0x1000`.
 3. Copies the resident hook body from the combined file into that block BSS.
-4. Zeroes the `0x180`-byte slot at `body + 0xDA0`.
+4. Zeroes the `0x200`-byte slot at `body + 0x2000`.
 5. Patches the three stock sites to `body + offset`.
 6. Flushes the I-cache and publishes the **MHF2** magic.
 
@@ -260,10 +295,11 @@ The three patched sites are:
 | Merge | `0xC0427854` | playback full-resolution transform / blend |
 | File open | `0xC0365FB0` | capture-name parser for `FPnnnnnn.JPG` |
 
-The slot lives at `body + 0xDA0` and is `0x180` bytes. Its magic is **MHF2**
+The slot lives at `body + 0x2000` and is `0x200` bytes. Its magic is **MHF2**
 (`0x3246484D`). Key fields include capture count, merge count, state, frame
 count, blend value, 48 MB accumulator pointer/handle, encoder result, output
-file number, ring count/head/ring[8], selected FP set, and playback jump state.
+file number, ring count/head/ring[8], selected FP set, parked-task id and
+progress/text pointers, and playback jump state.
 
 ### Capture ring
 
@@ -281,18 +317,40 @@ The file-open hook runs at `0xC0365FB0`. It:
   `.JPG` case-folded);
 - writes the numeric value into the ring entry for the current capture.
 
-The ring holds the **last 8** captures. The Select picker shows the last five
-and lets you toggle **2–4** frames. Selection order is preserved. The playback
-entry image is the last capture; if it is not the first selected frame, the
-hook jumps to the first selected frame.
+The ring holds the **last 8** captures. The Select picker shows the newest four
+(rows 1–4; row 5 is retired and hidden) and detects **2–4** selected frames.
+Selection order is preserved. The playback entry image is the last capture; if
+it is not the first selected frame, the hook jumps to the first selected frame.
 
 ### Merge pipeline
 
-When the slot state is `2` (merging), the playback transform is recognised by
-its `6000×4000 → 2048×1364` descriptor fields. The hook allocates a **48 MB**
-accumulator from the playback task on first use and copies frame 0 from
-`0x52E01000` into it. The remaining selected frames are blended into the
-accumulator in selection order, regardless of playback order.
+The primary engine is a parked merge task created at boot / UI-open (priority
+28, stack `0x2000`). **Merge** (key 43) sets the slot to state 6; the task
+claims it as state 7 and runs the menu merge. Per selected frame (2–4, selection
+order) it:
+
+- reads the source JPEG into a **24 MiB** file-class buffer (class `0xB`; the
+  camera's 9–15 MB stills fit with headroom);
+- constructs/decodes via the in-place Sigpro chain;
+- copies frame 0 into the **48 MB** type-9 accumulator and blends later frames
+  into it;
+- encodes a `6000×4000` JPEG into the **80 MB** type-9 work buffer;
+- writes `\DCIM\110SIGMA\FPnnnnnn.JPG` with mode `0x402` (create-exclusive,
+  1000 tries, `F_WRITE` then `F_DTOR(2)`, no `F_CLOSE`);
+- frees acc/work/jpeg and sets state `3` (done) / `4` (error).
+
+A 200 ms `MX_Tick` timer runs `mexp_tick` on the UI thread (~5 Hz) while the
+page is active: it publishes **Developing k/N** and the footer progress bar from
+the task's `S_MERGE` / `S_T_PROG`, then **Merged / Saved FPnnnnnn.JPG**. The
+parked merge task does **not** touch the GUI: it only writes `S_T_PROG`, and the
+200 ms UI tick relays it to the visible footer bar `MX_ProgW`. This removed the
+last non-UI-task GUI call. The footer bar is a 300x16 accent track at footer
+`(570,42)` whose fill binds to `MX_ProgW` (index 159, 0..300 design units);
+`MX_Prog` (index 157) stays the parked task's silent 0..100 echo.
+
+If the task cannot be created (`task_ok=0`), Merge falls back to the legacy
+state-5 **"Play to merge"** path and Play runs the camera-confirmed playback
+transform. The task create is retried on the next page open.
 
 Blend modes:
 
@@ -334,11 +392,14 @@ Entry focus lands on the page-tab row **3451**, not the stock tab bar (55), so
 Left/Right paging reaches the sup. The Select row stays in physical slot 3
 (key 44) and is popup-free. Merge is slot 2 (key 43); Blend is slot 4 (key 45).
 
-The Select picker is **FT_MEPS**: last five captures, OK toggles, MENU returns,
-and the fifth toggle is ignored. The blend picker is **FT_MEBL**: four
-popup-free rows, Right/OK writes the pick, and it auto-returns to FT_MEXP. Row
-keys are 1–4 (Add / Average / Brightest / Darkest); keys 0 and 5 are ignored.
-The blend page is blocked while merging.
+The Select picker is **FT_MEPS**: the newest four captures in rows 1–4, row 5
+retired/hidden, **OK / keys 1–4** toggle, and MENU returns. There is **no Select
+All row**. Every visible frame with a known FP number is selected by default
+when the capture window changes; a user toggle persists while the window is
+unchanged, and Merge re-runs the auto-selection. The blend picker is
+**FT_MEBL**: four popup-free rows, Right/OK writes the pick, and it auto-returns
+to FT_MEXP. Row keys are 1–4 (Add / Average / Brightest / Darkest); keys 0 and
+5 are ignored. The blend page is blocked while merging.
 
 The page pack uses separate variable namespaces so it cannot collide with
 `FPSUP.BIN`:
@@ -347,7 +408,7 @@ The page pack uses separate variable namespaces so it cannot collide with
 - `MS_*` for the select page;
 - `MB_*` for the blend page.
 
-The v0.8.1 pack has 157 variables (indices 0–156), with the blend block at
+The v0.9.0 pack has 160 variables (indices 0–159), with the blend block at
 145–156. The embedded pack is installed against the sup's own block; it is not
 an FSB4 sup.
 
@@ -391,8 +452,9 @@ counter.
 
 - The offline tests run against a fake loader under Unicorn, covering the page
   pack, selection picker, blend page, hook install, capture ring, merge math,
+  the parked merge task (including **10 repeated merges in one boot**),
   collision naming, and alignment.
-- The v0.8.1 page test runs with **no UI file** in the fake loader, so it
+- The v0.9.0 page test runs with **no UI file** in the fake loader, so it
   passes only when the embedded pack installs from the combined block; it needs
   the Ver.5.02 firmware image and the fpSup loader-v4/uishare tooling.
 - `src/test_alignment.py` checks compiled `.text` alignment and rejects
@@ -402,23 +464,52 @@ counter.
   firmware image; neither the loader/menu nor the firmware image is included
   or distributed.
 - `src/build_mexp_ui.py` builds the internal FT4S page pack. The release does
-  not ship that file.
-- The tests require an fpSup **loader-v4 / uishare** tooling checkout. End
-  users obtain the loader environment from the fpSup project; this repository
-  does not redistribute it.
+  not require end users to ship that file.
 
-**Camera verification (2026-12-07):** the v0.8.1 one-BIN is camera-verified
-with the **full sup set plus USB-Shell** — the configuration that exhausted the
-v0.8.0 shared loader cave. The three stock sites were patched and `me_state`
-reported `hook_present=1`. The page build carries **v0.8.1**; Multi Exposure was On;
-two full-resolution JPEGs were counted (last frame `6000x4000`); **Select**
-listed the FP frames; and a merge produced a merged image that was visible after
-reboot. The hook body and slot now live in the sup's own block BSS, so the
-install no longer depends on loader cave space.
+**Stability fixes (2026-12-10):**
 
-The v0.8.0 one-BIN remains a historical release: it was camera-verified on
-2026-12-05 with a minimal card and no UI file, but its `cave_alloc` install
-failed once other fpSup modules had consumed the shared cave.
+- **No GUI progress setter in the parked task.** The parked merge task no
+  longer calls the GUI progress setter (`post_prog` / `F_POST`). It writes only
+  `S_T_PROG`; the 200 ms UI tick relays that value to the visible footer bar
+  `MX_ProgW` (0..300). This removed the last non-UI-task GUI call.
+- **Arm clears stale task words.** `slot_arm_merge` clears the stale task
+  stage/frame/err/hb/prog words (not the buffer handles) on every new request,
+  so a fresh merge cannot read a leftover result from the previous one.
+- **Sigpro decode-object free (root fix).** The `0x50`-byte
+  `XC_SigproJpegDecomp` object that `F_POOL` allocates per frame is now released
+  after every decode via the stock scalar deleting destructor
+  `0xC0426B00(obj, r1=3)`, which returns the block to the 8-cell `OpNew` pool.
+  Previously 8 decodes (2 merges x 4 frames) exhausted the pool and the 9th
+  `F_POOL` hit the firmware fatal infinite loop, so the third merge hung at
+  **Developing 0/4**. The offline task test models the 8-cell pool (peak <= 1
+  live, alloc == release, r1 == 3) and proves the old path exhausts at decode 9.
+- **Merge duration caveat.** During a 4-frame merge the camera is unresponsive
+  for roughly **15-17 s** while it decodes and encodes. The screen can look
+  stuck at **Developing k/N**, and USB/shell reads starve. Do **not** pull the
+  battery; wait up to about 60 s. The merge completes.
+
+The build order matters: run `build_mexp_ui.py`, then `build.py --no-embed`
+(split), then `build.py` (embedded) last so `out/mexp_build.h` matches the
+shipped BIN.
+
+The tests require an fpSup **loader-v4 / uishare** tooling checkout. End users
+obtain the loader environment from the fpSup project; this repository does not
+redistribute it.
+
+**Camera status (2026-12-10):** the final v0.9.0 build passed the full camera
+matrix on a physical SIGMA fp **Ver.5.02** on 2026-12-10: 10 merges in one boot
+with 2/3/4 frames and all four blends (Add/Average/Brightest/Darkest), the lazy
+post-merge auto re-arm flow (merge, shoot new photos, merge again with no Reset
+or reboot), MEXP.CFG persistence across battery pulls (On+Darkest survives;
+Reset->Off+Average survives), the off-page timer and warm re-entry, and the
+footer progress bar, with no freeze. The 4-frame merge keeps the camera
+unresponsive for about 15-17 s while it decodes and encodes; wait up to 60 s and
+do not pull the battery. v0.8.2 remains the previous camera-validated release.
+
+The v0.8.1 and v0.8.0 one-BINs remain historical releases. v0.8.0 was
+camera-verified on 2026-12-05 with a minimal card and no UI file, but its
+`cave_alloc` install failed once other fpSup modules had consumed the shared
+cave; v0.8.1 fixed that.
 
 ### Safety
 
@@ -436,11 +527,19 @@ failed once other fpSup modules had consumed the shared cave.
 - The merge allocates a large RAM buffer; keep other features simple while
   testing.
 - Playback needs a reboot/reinsert to see a newly merged file, and the new file
-  is at the end of the list.
+  is at the end of the list. The menu-only merge itself needs no Playback.
+- Exiting stock Playback with the half shutter (S1) can freeze the custom page
+  beneath (battery pull); leave Playback with Play or stay in the menu.
 - Merged output uses low `FP000001+` numbers and collision-increments; it does
   not advance the camera's capture counter.
-- v0.8.1 single-BIN packaging is camera-verified (2026-12-07) on Ver.5.02;
-  other units/firmware are untested.
+- The 200 ms page timer has no page-leave Stop because no proven leave-event
+  donor exists in the fpSup tree; the tick keeps running invisibly off-page.
+- **Full camera matrix validated (2026-12-10).** The final build passed 10
+  merges in one boot with 2/3/4 frames and all four blends, the lazy post-merge
+  auto re-arm flow, MEXP.CFG persistence across battery pulls, the off-page
+  timer and warm re-entry, and the footer progress bar, with no freeze. A
+  4-frame merge leaves the camera unresponsive for about 15-17 s; wait up to
+  60 s and do not pull the battery.
 - Experimental community tool. Keep a card backup.
 
 ## Credits / license
