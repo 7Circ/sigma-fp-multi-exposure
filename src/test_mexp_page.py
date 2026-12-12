@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
-"""Offline test for the Multi Exposure v0.9.0 submenu under the fake v4 UI.
+"""Offline test for the Multi Exposure v0.9.1 submenu under the fake v4 UI.
 
 Boots the real loader with UI, the real FPSUP.BIN/SUPMGR.BIN, the combined
 one-bin sup and the three-page FT_MEXP/FT_MEPS/FT_MEBL pack embedded in it.
-Covers the single-press Multi Exposure toggle (key 42, no popup), the v0.9.0
+Covers the single-press Multi Exposure toggle (key 42, no popup), the v0.9.1
 FT_MEPS picker (rows 1-4 are the newest four capture sequences, row 5 is
 retired and never shown, no Select All row), the automatic default selection
-of every visible frame with a known FP number whenever the capture window
-changes (a user toggle persists while the window is unchanged), the FP names
-from the count hook's ring, "*" checkmarks, "N selected", the empty and
-unknown-number pickers with their footer hints, the Blend jump row and its
+of every visible frame with a known name whenever the capture window changes
+(a user toggle persists while the window is unchanged), the exact 8-char stems
+the file-open hook records (FP009262, SDIM9263, a 0000 tail; "Capture N" only
+while the record is all zero; duplicate tails in different folders are
+distinct frames), "*" checkmarks, "N selected", the empty and unknown-name
+pickers with their footer hints, the exact per-frame source paths and output
+path published at Merge, the Blend jump row and its
 FT_MEBL picker (Add/Average/Brightest/Darkest, MB_Key 1..4, auto-return), the
 Merge guard/slot writes, Developing k/N from merge_total, Reset, the hidden
 page-2 slots, the page-geometry/bindings regression, the footer progress bar
@@ -29,7 +32,7 @@ ARM install, which publishes MHF2 with the resident hook-body pointer.  The
 fake firmware maps the stock site prologues so the install can patch them, and
 the slot is read at body + 0x2000.
 
-v0.9.0 keeps packing the FT4S page data inside the same FSB4 file and installs
+v0.9.1 keeps packing the FT4S page data inside the same FSB4 file and installs
 it from the loader block before falling back to fpui_read.  The fake loader map
 below deliberately has NO UI file, so the page tests only pass when the
 embedded install runs; the combined-layout assertions pin the pack offset/size
@@ -59,8 +62,8 @@ import test_v4 as T  # noqa: E402
 from unicorn.arm_const import UC_ARM_REG_LR, UC_ARM_REG_PC, UC_ARM_REG_R0  # noqa: E402
 
 SRC = HERE / "src" / "multiexp.c"
-PAGE = HERE / "out" / "MultiExposure_v0.9.0_UI.BIN"
-SUP_NAME = "MultiExposure_v0.9.0.BIN"
+PAGE = HERE / "out" / "MultiExposure_v0.9.1_UI.BIN"
+SUP_NAME = "MultiExposure_v0.9.1.BIN"
 SUP_PATH = "\\fpSup\\" + SUP_NAME
 PAGE_PATH = "\\fpSup\\UI\\" + SUP_NAME  # kept for the C's fallback; NOT in files
 
@@ -121,6 +124,10 @@ SLOT_MSG = 0xBC
 SLOT_T_STAGE = 0x178
 SLOT_T_FRAME = 0x17C
 SLOT_T_PROG = 0x1A0
+SLOT_NAME = 0x1A4
+SLOT_FOLDER = 0x1C4
+SLOT_SEL_PATH = 0x1CC
+SLOT_OUT_PATH = 0x1DC
 MSG_BYTES = 0xBC
 HOOK_BSS_OFF = 0x1000
 
@@ -170,6 +177,10 @@ SPEC_SLOT = {
     "ME_SLOT_T_JPEGH": 0x198,
     "ME_SLOT_T_HB": 0x19C,
     "ME_SLOT_T_PROG": 0x1A0,
+    "ME_SLOT_NAME": SLOT_NAME,
+    "ME_SLOT_FOLDER": SLOT_FOLDER,
+    "ME_SLOT_SEL_PATH": SLOT_SEL_PATH,
+    "ME_SLOT_OUT_PATH": SLOT_OUT_PATH,
 }
 _src = SRC.read_text()
 for _name, _want in SPEC_SLOT.items():
@@ -344,6 +355,19 @@ def assert_constant_consistency():
     for i, (cname, hname) in enumerate(T_FIELDS):
         want = 0x178 + 4 * i
         assert cdef(cname) == hequ(hname) == want, (cname, hequ(hname), hex(want))
+
+    # Capture identity and the exact merge I/O paths.  names[4][8] + folders[4]
+    # are the ten contiguous words the hook's lazy re-arm clears; the output
+    # path ends inside the 0x200-byte slot.
+    for cname, hname, want in (
+        ("ME_SLOT_NAME", "S_NAME", 0x1A4),
+        ("ME_SLOT_FOLDER", "S_FOLDER", 0x1C4),
+        ("ME_SLOT_SEL_PATH", "S_SEL_PATH", 0x1CC),
+        ("ME_SLOT_OUT_PATH", "S_OUT_PATH", 0x1DC),
+    ):
+        assert cdef(cname) == hequ(hname) == want, (cname, hequ(hname), hex(want))
+    assert cdef("ME_SLOT_NAME") + 40 == cdef("ME_SLOT_SEL_PATH")
+    assert cdef("ME_SLOT_OUT_PATH") + 32 <= cdef("ME_SLOT_BYTES")
 
     # Menu-only merge: the task path is primary (Phase B2).  The legacy state-5
     # Play flow stays for task_ok=0.
@@ -768,7 +792,7 @@ def assert_select_binding():
 
     The clone names the column FT_S<k>; sel_rename() has to strip the four
     characters of "FT_S", not three, or the page binds MS_S<k> and the camera
-    shows no "*" checkmark.  v0.9.0 retired the Select All row, so the pack
+    shows no "*" checkmark.  v0.9.1 retired the Select All row, so the pack
     text table must not carry its label either.
     """
     data = PAGE.read_bytes()
@@ -957,13 +981,79 @@ def main():
     def slot_bytes(off, n):
         return bytes(cam.mu.mem_read(SLOT + off, n))
 
-    def set_ring(names):
-        """Fill the count hook's ring: capture sequence i -> FP number."""
-        for i, name in enumerate(names, 1):
-            fp = int(re.search(r"(\d+)", name).group(1))
-            slot_write(SLOT_RING + 4 * ((i - 1) & 7), fp)
-        slot_write(SLOT_RING_COUNT, len(names))
-        slot_write(SLOT_RING_HEAD, len(names) & 7)
+    def stem(name):
+        """8-char stem of a captured file name ("FP002001.JPG" -> "FP002001")."""
+        assert name.endswith(".JPG") and len(name) == 12, name
+        return name[:-4]
+
+    def seed(entries, count, ring_count=None):
+        """Write the hook's capture records exactly as its two bodies leave them.
+
+        entries = [(seq, name, folder)]: the file-open hook stores the exact
+        8-char stem and the <nnn> camera folder for the newest four sequences;
+        the count hook stores the numeric tail in the 8-cell ring and reports
+        the ring count.
+        """
+        for seq, name, folder in entries:
+            s = stem(name)
+            slot_write(SLOT_RING + 4 * ((seq - 1) & 7), int(s[4:8]))
+            cam.mu.mem_write(SLOT + SLOT_NAME + 8 * ((seq - 1) & 3), s.encode("ascii"))
+            cam.mu.mem_write(
+                SLOT + SLOT_FOLDER + 2 * ((seq - 1) & 3),
+                struct.pack("<H", folder),
+            )
+        slot_write(SLOT_RING_COUNT, count if ring_count is None else ring_count)
+        slot_write(SLOT_RING_HEAD, count & 7)
+        capture(count)
+
+    def set_ring(names, folders=None):
+        """Fill the ring and the newest-four name/folder records for `names`."""
+        if folders is None:
+            folders = [110] * len(names)
+        seed(list(zip(range(1, len(names) + 1), names, folders)), len(names))
+
+    def start(names, folders=None):
+        """Enable (slot_config clears the ring), then present the hook's ring,
+        names, folders and capture count exactly as saves would."""
+        enable(True)
+        set_ring(names, folders)
+
+    def ptr_cstr(off):
+        """NUL-terminated string behind the pointer published at a slot offset."""
+        ptr = slot_read(off)
+        assert ptr, (hex(off), ptr)
+        data = bytearray()
+        for i in range(64):
+            ch = bytes(cam.mu.mem_read(ptr + i, 1))
+            if ch == b"\0":
+                break
+            data += ch
+        return data.decode("latin1")
+
+    def set_out_path(path):
+        """Rewrite the C-owned output path, as a seeded/saved name would be."""
+        ptr = slot_read(SLOT_OUT_PATH)
+        assert ptr, hex(SLOT_OUT_PATH)
+        data = path.encode("latin1") + b"\0"
+        assert len(data) <= 28, (path, len(data))
+        cam.mu.mem_write(ptr, data)
+
+    def hook_advance():
+        """Emulate write_output's pre-open increment of digits 19..22 and
+        publish the resulting 4-digit tail to S_FILENO."""
+        ptr = slot_read(SLOT_OUT_PATH)
+        assert ptr, hex(SLOT_OUT_PATH)
+        data = bytearray(cam.mu.mem_read(ptr, 28))
+        for i in range(22, 18, -1):
+            if data[i] == 0x39:
+                data[i] = 0x30
+                continue
+            data[i] += 1
+            break
+        cam.mu.mem_write(ptr, bytes(data))
+        num = int(bytes(data[19:23]).decode("ascii"))
+        slot_write(SLOT_FILENO, num)
+        return num
 
     def page(p):
         want = "1 / 2" if p == 1 else "2 / 2"
@@ -986,13 +1076,6 @@ def main():
 
     def capture(n):
         slot_write(SLOT_CAPTURE, n)
-
-    def start(names):
-        """Enable (slot_config clears the ring), then present the hook's ring
-        entries and capture count exactly as saves would."""
-        enable(True)
-        set_ring(names)
-        capture(len(names))
 
     def open_picker():
         """Page-1 key 44 opens FT_MEPS; entry focus is always row 1."""
@@ -1036,7 +1119,7 @@ def main():
     assert cam.vars["MX_ProgW"][1] == 0, cam.vars["MX_ProgW"]
     assert cam.vars["MX_N1"][1] == "Multi Exposure", cam.vars["MX_N1"]
     assert cam.vars["MX_A1"][1] == "Off", cam.vars["MX_A1"]
-    # v0.9.0: a jump/key row, not a popup: no max/popup/items, Jump=1.
+    # v0.9.1: a jump/key row, not a popup: no max/popup/items, Jump=1.
     assert cam.vars["MX_Max1"][1] == 0
     assert cam.vars["MX_Default1"][1] == 0
     assert cam.vars["MX_PopH1"][1] == 0
@@ -1046,7 +1129,7 @@ def main():
     assert cam.vars["MX_Visible0"][1] == 0
     assert cam.vars["MX_Visible1"][1] == 1
     assert cam.vars["MX_Title"][1] == 1
-    assert cam.vars["MX_Version"][1] == "v0.9.0", cam.vars["MX_Version"]
+    assert cam.vars["MX_Version"][1] == "v0.9.1", cam.vars["MX_Version"]
     assert cam.vars["MX_PageText"][1] == "1 / 2"
     assert cam.vars["MX_TabVisible1"][1] == 1
     assert cam.vars["MX_TabVisible2"][1] == 1
@@ -1238,6 +1321,201 @@ def main():
     assert cam.vars["MX_A3"][1] == "3 selected", cam.vars["MX_A3"]
     assert cam.vars["MS_A1"][1] == " ", cam.vars["MS_A1"]
 
+    # --- 1c. Exact hook names, unknown records, duplicate tails -------------
+    # The picker shows the 8-char stem the file-open hook recorded, whatever
+    # its prefix: FP009262, SDIM9263 and a 0000 tail are all real names.
+    reset()
+    start(
+        ["FP009262.JPG", "SDIM9263.JPG", "FP000000.JPG", "SDIM0001.JPG"],
+        folders=[110, 110, 111, 112],
+    )
+    open_picker()
+    assert [cam.vars[f"MS_N{k}"][1] for k in range(1, 5)] == [
+        "FP009262",
+        "SDIM9263",
+        "FP000000",
+        "SDIM0001",
+    ]
+    for r in range(1, 5):
+        assert cam.vars[f"MS_A{r}"][1] == "*", (r, cam.vars[f"MS_A{r}"])
+    assert cam.vars["MX_A3"][1] == "4 selected", cam.vars["MX_A3"]
+
+    # The task path reads the exact paths and accepts a name whose numeric tail
+    # is 0000 (only the Play fallback cannot address it).
+    reset()
+    start(["FP000000.JPG", "SDIM9263.JPG"], folders=[111, 112])
+    open_picker()
+    assert cam.vars["MX_A3"][1] == "2 selected", cam.vars["MX_A3"]
+    refresh_status()
+    fire(cam, "MX_Key", 43)
+    assert slot_read(SLOT_STATE) == 6, hex(slot_read(SLOT_STATE))
+    assert slot_read(SLOT_FRAMES) == 2, slot_read(SLOT_FRAMES)
+    assert [slot_read(SLOT_SEL_SEQ), slot_read(SLOT_SEL_NUM)] == [1, 0]
+    p0, p1, po = (
+        ptr_cstr(SLOT_SEL_PATH),
+        ptr_cstr(SLOT_SEL_PATH + 4),
+        ptr_cstr(SLOT_OUT_PATH),
+    )
+    assert p0 == r"\DCIM\111SIGMA\FP000000.JPG", p0
+    assert p1 == r"\DCIM\112SIGMA\SDIM9263.JPG", p1
+    assert po == r"\DCIM\111SIGMA\FP000000.JPG", po
+
+    # The end-user File Name `_FP0****`: a leading underscore in the 4-char
+    # prefix, a 100SIGMA folder.  The picker row, the exact source path and the
+    # output path (first selected folder, FP prefix) all carry it unchanged.
+    reset()
+    start(["_FP00053.JPG", "SDIM9263.JPG"], folders=[100, 112])
+    open_picker()
+    assert [cam.vars[f"MS_N{k}"][1] for k in range(1, 3)] == [
+        "_FP00053",
+        "SDIM9263",
+    ]
+    assert cam.vars["MX_A3"][1] == "2 selected", cam.vars["MX_A3"]
+    refresh_status()
+    fire(cam, "MX_Key", 43)
+    assert slot_read(SLOT_STATE) == 6, hex(slot_read(SLOT_STATE))
+    assert slot_read(SLOT_FRAMES) == 2, slot_read(SLOT_FRAMES)
+    assert slot_read(SLOT_SEL_FP) == 53, slot_read(SLOT_SEL_FP)
+    assert slot_read(SLOT_SEL_FP + 4) == 9263, slot_read(SLOT_SEL_FP + 4)
+    assert ptr_cstr(SLOT_SEL_PATH) == r"\DCIM\100SIGMA\_FP00053.JPG"
+    assert ptr_cstr(SLOT_SEL_PATH + 4) == r"\DCIM\112SIGMA\SDIM9263.JPG"
+    # The output follows the first source's folder and prefix; the hook's
+    # pre-open increment turns the same-prefix max tail 0053 into 0054.
+    assert ptr_cstr(SLOT_OUT_PATH) == r"\DCIM\100SIGMA\_FP00053.JPG"
+    assert hook_advance() == 54
+    assert ptr_cstr(SLOT_OUT_PATH) == r"\DCIM\100SIGMA\_FP00054.JPG"
+    assert slot_read(SLOT_FILENO) == 54, slot_read(SLOT_FILENO)
+    slot_write(SLOT_STATE, 3)
+    refresh_status()
+    assert cam.vars["MX_A5"][1] == "Merged", cam.vars["MX_A5"]
+    assert cam.vars["MX_OK"][1] == "Saved _FP00054.JPG", cam.vars["MX_OK"]
+
+    # Mixed prefixes: the first selected source fixes the 4-char prefix, and
+    # the max tail is taken only among selected frames sharing it.  The SDIM
+    # name is ignored; 0053/0058 -> the first free _FP0 name is 0059.
+    reset()
+    start(
+        ["_FP00053.JPG", "_FP00058.JPG", "SDIM9263.JPG"],
+        folders=[100, 100, 112],
+    )
+    open_picker()
+    assert cam.vars["MX_A3"][1] == "3 selected", cam.vars["MX_A3"]
+    refresh_status()
+    fire(cam, "MX_Key", 43)
+    assert slot_read(SLOT_STATE) == 6, hex(slot_read(SLOT_STATE))
+    assert slot_read(SLOT_FRAMES) == 3, slot_read(SLOT_FRAMES)
+    assert ptr_cstr(SLOT_OUT_PATH) == r"\DCIM\100SIGMA\_FP00058.JPG"
+    assert hook_advance() == 59
+    assert ptr_cstr(SLOT_OUT_PATH) == r"\DCIM\100SIGMA\_FP00059.JPG"
+    slot_write(SLOT_STATE, 3)
+    refresh_status()
+    assert cam.vars["MX_OK"][1] == "Saved _FP00059.JPG", cam.vars["MX_OK"]
+
+    # Two frames with the same four-digit tail in different folders are
+    # distinct and independently selectable (the selection is keyed by
+    # capture sequence, not by the numeric tail).
+    reset()
+    start(["FP009262.JPG", "SDIM9262.JPG"], folders=[110, 111])
+    open_picker()
+    assert [cam.vars[f"MS_N{k}"][1] for k in range(1, 3)] == [
+        "FP009262",
+        "SDIM9262",
+    ]
+    assert cam.vars["MX_A3"][1] == "2 selected", cam.vars["MX_A3"]
+    fire(cam, "MS_Key", 1)  # FP009262 off, SDIM9262 stays
+    assert cam.vars["MX_A3"][1] == "1 selected", cam.vars["MX_A3"]
+    assert cam.vars["MS_A1"][1] == " ", cam.vars["MS_A1"]
+    assert cam.vars["MS_A2"][1] == "*", cam.vars["MS_A2"]
+    fire(cam, "MS_Key", 1)  # back on: order is now (seq 2, seq 1)
+    assert cam.vars["MX_A3"][1] == "2 selected", cam.vars["MX_A3"]
+    refresh_status()
+    fire(cam, "MX_Key", 43)
+    assert slot_read(SLOT_STATE) == 6, hex(slot_read(SLOT_STATE))
+    assert slot_read(SLOT_FRAMES) == 2
+    assert [slot_read(SLOT_SEL_FP + 4 * i) for i in range(2)] == [9262, 9262]
+    assert slot_read(SLOT_SEL_FP + 8) == 0
+    assert ptr_cstr(SLOT_SEL_PATH) == r"\DCIM\111SIGMA\SDIM9262.JPG"
+    assert ptr_cstr(SLOT_SEL_PATH + 4) == r"\DCIM\110SIGMA\FP009262.JPG"
+    assert slot_read(SLOT_SEL_PATH + 8) == 0
+    assert slot_read(SLOT_SEL_PATH + 12) == 0
+    # The output folder and prefix follow the first selected source (seq 2 ->
+    # 111, SDIM); the hook opens the next tail (9263) beside it.
+    assert ptr_cstr(SLOT_OUT_PATH) == r"\DCIM\111SIGMA\SDIM9262.JPG"
+    # Every published path pointer must lie in the C state window
+    # [body - HOOK_BSS_OFF, body): the hook rejects anything else.
+    for off in (SLOT_SEL_PATH, SLOT_SEL_PATH + 4, SLOT_OUT_PATH):
+        ptr = slot_read(off)
+        assert body - HOOK_BSS_OFF <= ptr < body, (
+            hex(off),
+            hex(ptr),
+            hex(body - HOOK_BSS_OFF),
+            hex(body),
+        )
+
+    # A count-hook save whose file open left the name record all zero says
+    # "Capture N", is never auto-selected, and Merge says "Pick 2-4" once one
+    # named frame is selected.
+    reset()
+    enable(True)
+    seed([(3, "SDIM9263.JPG", 111)], 3)
+    open_picker()
+    assert [cam.vars[f"MS_N{k}"][1] for k in range(1, 4)] == [
+        "Capture 1",
+        "Capture 2",
+        "SDIM9263",
+    ]
+    assert [cam.vars[f"MS_A{k}"][1] for k in range(1, 4)] == [" ", " ", "*"]
+    assert cam.vars["MX_A3"][1] == "1 selected", cam.vars["MX_A3"]
+    fire(cam, "MS_Key", 3)  # the only named frame off -> none selectable
+    assert cam.vars["MX_A3"][1] == "None", cam.vars["MX_A3"]
+    fire(cam, "MS_Key", 3)
+    assert cam.vars["MX_A3"][1] == "1 selected", cam.vars["MX_A3"]
+    refresh_status()
+    fire(cam, "MX_Key", 43)
+    assert slot_read(SLOT_STATE) == 1, hex(slot_read(SLOT_STATE))
+    assert cam.vars["MX_OK"][1] == "Pick 2-4", cam.vars["MX_OK"]
+
+    # count > 0 but every name record zero: nothing is selectable, and Merge
+    # must say "No numbers" (the count/number guard), not "Pick 2-4".
+    reset()
+    enable(True)
+    for i in range(1, 4):
+        slot_write(SLOT_RING + 4 * ((i - 1) & 7), 2000 + i)
+    slot_write(SLOT_RING_COUNT, 3)
+    slot_write(SLOT_RING_HEAD, 3)
+    capture(3)
+    open_picker()
+    assert [cam.vars[f"MS_N{k}"][1] for k in range(1, 4)] == [
+        "Capture 1",
+        "Capture 2",
+        "Capture 3",
+    ]
+    assert cam.vars["MX_A3"][1] == "None", cam.vars["MX_A3"]
+    refresh_status()
+    fire(cam, "MX_Key", 43)
+    assert slot_read(SLOT_STATE) == 1, hex(slot_read(SLOT_STATE))
+    assert cam.vars["MX_OK"][1] == "No numbers", cam.vars["MX_OK"]
+
+    # A selection whose sequence left the newest-four window is dropped: a
+    # fifth capture shifts the window and the default selection rebuilds from
+    # the new rows (selection_revalidate is the safety net for the same step).
+    reset()
+    start([f"FP00200{i}.JPG" for i in range(1, 5)])
+    open_picker()
+    assert cam.vars["MX_A3"][1] == "4 selected", cam.vars["MX_A3"]
+    fire(cam, "MS_Key", 4)  # seq 4 off
+    assert cam.vars["MX_A3"][1] == "3 selected", cam.vars["MX_A3"]
+    set_ring([f"FP00200{i}.JPG" for i in range(1, 6)])
+    capture(5)
+    open_picker()
+    assert [cam.vars[f"MS_N{k}"][1] for k in range(1, 5)] == [
+        "FP002002",
+        "FP002003",
+        "FP002004",
+        "FP002005",
+    ]
+    assert cam.vars["MX_A3"][1] == "4 selected", cam.vars["MX_A3"]
+
     # --- 2. Merge guards and slot writes ------------------------------------
     reset()
     start([f"FP00200{i}.JPG" for i in range(1, 6)])
@@ -1289,6 +1567,10 @@ def main():
     fps = [slot_read(SLOT_SEL_FP + 4 * i) for i in range(4)]
     assert fps == [2002, 2003, 2004, 2005], fps
     assert slot_read(SLOT_SEL_FP + 16) == 0, hex(slot_read(SLOT_SEL_FP + 16))
+    # The exact per-frame paths and the output path the parked task reads.
+    for i, name in enumerate(("FP002002", "FP002003", "FP002004", "FP002005")):
+        assert ptr_cstr(SLOT_SEL_PATH + 4 * i) == rf"\DCIM\110SIGMA\{name}.JPG", i
+    assert ptr_cstr(SLOT_OUT_PATH) == r"\DCIM\110SIGMA\FP002005.JPG"
     assert slot_read(SLOT_PB_PTR) == 0, hex(slot_read(SLOT_PB_PTR))
     assert slot_read(SLOT_MERGE) == 0
     assert slot_read(SLOT_ENTRY_DONE) == 0
@@ -1334,36 +1616,35 @@ def main():
     refresh_status()
     assert cam.vars["MX_A5"][1] == "Developing 1/3", cam.vars["MX_A5"]
 
-    # The hook stores the numeric output number in S_FILENO (slot offset 0x34):
-    # 7 names \DCIM\110SIGMA\FP000007.JPG.  The C UI formats the six zero-padded
-    # digits itself from the value, not from ASCII bytes in the word.
-    slot_write(SLOT_FILENO, 7)
+    # The C footer copies the basename of the saved output path; write_output
+    # increments the 4-digit tail in place before the successful open.
+    assert hook_advance() == 2004
     slot_write(SLOT_STATE, 3)
     refresh_status()
     assert cam.vars["MX_A5"][1] == "Merged", cam.vars["MX_A5"]
-    assert cam.vars["MX_OK"][1] == "Saved FP000007.JPG", cam.vars["MX_OK"]
+    assert cam.vars["MX_OK"][1] == "Saved FP002004.JPG", cam.vars["MX_OK"]
 
     # The result is persistent: paging, a Blend change and the picker all run
     # refresh()/status_from_capture() while the hook still says DONE (3).
     page(2)
-    assert cam.vars["MX_OK"][1] == "Saved FP000007.JPG", cam.vars["MX_OK"]
+    assert cam.vars["MX_OK"][1] == "Saved FP002004.JPG", cam.vars["MX_OK"]
     page(1)
     assert cam.vars["MX_A5"][1] == "Merged", cam.vars["MX_A5"]
-    assert cam.vars["MX_OK"][1] == "Saved FP000007.JPG", cam.vars["MX_OK"]
+    assert cam.vars["MX_OK"][1] == "Saved FP002004.JPG", cam.vars["MX_OK"]
 
     blend(0)  # Average -> Add: status_from_capture early-outs
     assert cam.vars["MX_A4"][1] == "Add"
     assert cam.vars["MX_A5"][1] == "Merged", cam.vars["MX_A5"]
-    assert cam.vars["MX_OK"][1] == "Saved FP000007.JPG", cam.vars["MX_OK"]
+    assert cam.vars["MX_OK"][1] == "Saved FP002004.JPG", cam.vars["MX_OK"]
     blend(1)  # back to Average
     assert cam.vars["MX_A5"][1] == "Merged", cam.vars["MX_A5"]
 
     fire(cam, "MX_Key", 44)  # picker opens; its refresh keeps the message
     assert cam.shown[-1] == (cam.shown[-1][0], "FT_MEPS"), cam.shown[-1]
-    assert cam.vars["MX_OK"][1] == "Saved FP000007.JPG", cam.vars["MX_OK"]
+    assert cam.vars["MX_OK"][1] == "Saved FP002004.JPG", cam.vars["MX_OK"]
     refresh_status()  # the close path: another full refresh cycle
     assert cam.vars["MX_A5"][1] == "Merged", cam.vars["MX_A5"]
-    assert cam.vars["MX_OK"][1] == "Saved FP000007.JPG", cam.vars["MX_OK"]
+    assert cam.vars["MX_OK"][1] == "Saved FP002004.JPG", cam.vars["MX_OK"]
 
     # Reset keeps the old behaviour: Idle plus the generic page hint.
     reset()
@@ -1372,35 +1653,32 @@ def main():
 
     # A new Merge replaces the message with Developing k/N; the next hook DONE
     # shows the newly saved name, not the previous one.
-    start([f"FP00200{i}.JPG" for i in range(1, 4)])
+    start(["FP002004.JPG", "FP002005.JPG"])
     open_picker()
     refresh_status()
     fire(cam, "MX_Key", 43)
-    assert cam.vars["MX_A5"][1] == "Developing 0/3", cam.vars["MX_A5"]
+    assert cam.vars["MX_A5"][1] == "Developing 0/2", cam.vars["MX_A5"]
     assert cam.vars["MX_OK"][1] == hint, cam.vars["MX_OK"]
-    slot_write(SLOT_MERGE, 3)
-    slot_write(SLOT_FILENO, 12)
+    assert hook_advance() == 2006
+    slot_write(SLOT_MERGE, 2)
     slot_write(SLOT_STATE, 3)
     refresh_status()
     assert cam.vars["MX_A5"][1] == "Merged", cam.vars["MX_A5"]
-    assert cam.vars["MX_OK"][1] == "Saved FP000012.JPG", cam.vars["MX_OK"]
+    assert cam.vars["MX_OK"][1] == "Saved FP002006.JPG", cam.vars["MX_OK"]
 
-    # A six-digit number fills every digit; the format is still exact.
+    # The footer copies the output basename verbatim, whatever its prefix and
+    # digits, and does not consult S_FILENO.
+    set_out_path(r"\DCIM\100SIGMA\_FP00001.JPG")
     slot_write(SLOT_FILENO, 123456)
     refresh_status()
     assert cam.vars["MX_A5"][1] == "Merged", cam.vars["MX_A5"]
-    assert cam.vars["MX_OK"][1] == "Saved FP123456.JPG", cam.vars["MX_OK"]
+    assert cam.vars["MX_OK"][1] == "Saved _FP00001.JPG", cam.vars["MX_OK"]
 
-    # Past six digits the value clamps rather than spilling into ".JPG".
-    slot_write(SLOT_FILENO, 1234567)
-    refresh_status()
-    assert cam.vars["MX_OK"][1] == "Saved FP999999.JPG", cam.vars["MX_OK"]
-
-    # No published number: "Merged" stays, the footer says just "Saved".
+    set_out_path(r"\DCIM\111SIGMA\SDIM9263.JPG")
     slot_write(SLOT_FILENO, 0)
     refresh_status()
     assert cam.vars["MX_A5"][1] == "Merged", cam.vars["MX_A5"]
-    assert cam.vars["MX_OK"][1] == "Saved", cam.vars["MX_OK"]
+    assert cam.vars["MX_OK"][1] == "Saved SDIM9263.JPG", cam.vars["MX_OK"]
 
     # Auto-selection needs no picker visit: the Merge path runs the same
     # default selection, so a plain page refresh already reports Ready.
@@ -1454,11 +1732,11 @@ def main():
     )
 
     # Terminal 3: Merged and the saved name, again with no key event.
+    assert hook_advance() == 2003
     slot_write(SLOT_STATE, 3)
-    slot_write(SLOT_FILENO, 31)
     fire(cam, "MX_Prog", 100)
     assert cam.vars["MX_A5"][1] == "Merged", cam.vars["MX_A5"]
-    assert cam.vars["MX_OK"][1] == "Saved FP000031.JPG", cam.vars["MX_OK"]
+    assert cam.vars["MX_OK"][1] == "Saved FP002003.JPG", cam.vars["MX_OK"]
 
     # Terminal 4: the task's slot 0xB4 text becomes the footer.
     text_ptr = slot_read(SLOT_TEXT_PTR)
@@ -1477,10 +1755,10 @@ def main():
     fire(cam, "MX_Key", 43)
     slot_write(SLOT_MERGE, 2)
     slot_write(SLOT_STATE, 3)
-    slot_write(SLOT_FILENO, 32)
+    assert hook_advance() == 2003
     refresh_status()
     assert cam.vars["MX_A5"][1] == "Merged", cam.vars["MX_A5"]
-    assert cam.vars["MX_OK"][1] == "Saved FP000032.JPG", cam.vars["MX_OK"]
+    assert cam.vars["MX_OK"][1] == "Saved FP002003.JPG", cam.vars["MX_OK"]
 
     # Reset at 6 cancels the request (the task's 6->7 re-read aborts).
     reset()
@@ -1534,11 +1812,11 @@ def main():
     assert cam.vars["MX_Prog"][1] == 0, cam.vars["MX_Prog"]
 
     # terminal 3: Merged, the saved name, bar 300 (100% x 3)
+    assert hook_advance() == 2003
     slot_write(SLOT_STATE, 3)
-    slot_write(SLOT_FILENO, 18)
     fire(cam, "MX_Tick", 1)
     assert cam.vars["MX_A5"][1] == "Merged", cam.vars["MX_A5"]
-    assert cam.vars["MX_OK"][1] == "Saved FP000018.JPG", cam.vars["MX_OK"]
+    assert cam.vars["MX_OK"][1] == "Saved FP002003.JPG", cam.vars["MX_OK"]
     assert cam.vars["MX_ProgW"][1] == 300, cam.vars["MX_ProgW"]
     assert cam.vars["MX_Prog"][1] == 0, cam.vars["MX_Prog"]
 
@@ -1740,14 +2018,14 @@ def main():
     cam2, seen2 = boot_cam({CFG_PATH: cfg})
     assert cam2.vars["MX_A1"][1] == "On", cam2.vars["MX_A1"]
     assert cam2.vars["MX_A4"][1] == "Brightest", cam2.vars["MX_A4"]
-    assert cam2.vars["MX_Version"][1] == "v0.9.0", cam2.vars["MX_Version"]
+    assert cam2.vars["MX_Version"][1] == "v0.9.1", cam2.vars["MX_Version"]
     body2 = cam2.callsvc("find", HOOK_ID)
     assert body2, "second boot did not provide MHF2"
     slot2 = body2 + SLOT_OFF
     assert struct.unpack("<I", cam2.mu.mem_read(slot2 + SLOT_STATE, 4))[0] == 1, (
         "persisted On did not arm the slot"
     )
-    # v0.9.0 stability: the boot thread must NOT run the camera setters; they
+    # v0.9.1 stability: the boot thread must NOT run the camera setters; they
     # are applied on the UI thread when the page opens (mexp_open).
     assert 0xC0059260 not in seen2, "boot thread ran the camera setters"
     # A valid file is read, not rewritten: the card bytes stay identical.
@@ -1776,7 +2054,33 @@ def main():
     fire(cam, "MX_Key", 43)
     assert slot_read(SLOT_STATE) == 5, hex(slot_read(SLOT_STATE))
     assert slot_read(SLOT_FRAMES) == 2
+    # The numeric S_SEL_FP array is still published for the Play fallback.
+    assert [slot_read(SLOT_SEL_FP + 4 * i) for i in range(2)] == [5001, 5002]
+    assert ptr_cstr(SLOT_SEL_PATH) == r"\DCIM\110SIGMA\FP005001.JPG"
+    assert ptr_cstr(SLOT_OUT_PATH) == r"\DCIM\110SIGMA\FP005002.JPG"
     assert cam.vars["MX_OK"][1] == "Play to merge", cam.vars["MX_OK"]
+
+    # The Play fallback cannot address a 0000 tail, nor duplicate tails in
+    # different folders: Merge refuses cleanly instead of arming state 5.
+    reset()
+    start(["FP000000.JPG", "SDIM9263.JPG"], folders=[110, 111])
+    open_picker()
+    assert cam.vars["MX_A3"][1] == "2 selected", cam.vars["MX_A3"]
+    refresh_status()
+    fire(cam, "MX_Key", 43)
+    assert slot_read(SLOT_STATE) == 1, hex(slot_read(SLOT_STATE))
+    assert slot_read(SLOT_FRAMES) == 0
+    assert cam.vars["MX_OK"][1] == "Playback unsupported", cam.vars["MX_OK"]
+
+    reset()
+    start(["FP009262.JPG", "SDIM9262.JPG"], folders=[110, 111])
+    open_picker()
+    assert cam.vars["MX_A3"][1] == "2 selected", cam.vars["MX_A3"]
+    refresh_status()
+    fire(cam, "MX_Key", 43)
+    assert slot_read(SLOT_STATE) == 1, hex(slot_read(SLOT_STATE))
+    assert slot_read(SLOT_FRAMES) == 0
+    assert cam.vars["MX_OK"][1] == "Playback unsupported", cam.vars["MX_OK"]
     cam, SLOT = keep_cam, keep_slot
 
     # --- 9. Phase-0 slot anchors: 0xB0 / 0xB4 / 0xB8 -----------------------
@@ -1820,11 +2124,12 @@ def main():
     anchors()  # mexp_open re-published
 
     print(
-        "mexp v0.9.0 pages: embedded pack (no Select All text), single-press "
+        "mexp v0.9.1 pages: embedded pack (no Select All text), single-press "
         "On/Off (key 42, no popup), FT_MEPS newest four capture rows "
-        "(row 5 retired, default selection on capture-window change, toggle "
-        "persistence, FP names/*/N selected, Capture N/No frames anchors), "
-        "guards, slot table, Developing k/N, task flow (state 6, the task only "
+        "(row 5 retired, exact FP/SDIM 8-char stems, default selection on "
+        "capture-window change, toggle persistence, duplicate tails across "
+        'folders, "Capture N"/No frames anchors), guards, slot table, exact '
+        "sel/out paths, Developing k/N, task flow (state 6, the task only "
         "writes S_T_PROG, footer bar MX_ProgW 0..300 relayed by the tick on "
         "done/error text, Reset 6 cancel / 7 refused, task_ok=0 -> "
         "state 5), lazy post-merge re-arm (first save after DONE -> Captured 1, "

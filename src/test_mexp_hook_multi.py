@@ -41,6 +41,9 @@ except ImportError:
 
 SRC = HERE / "src" / "mexp_hook_sup.S"
 CAVE = 0xC0730000
+# The C's struct me_state is slot-0x3000, i.e. body-0x1000: place the fake C
+# state immediately before the cave that holds the body.
+STATE = CAVE - 0x1000
 STACK = 0x40003000
 STOP = 0x40001000
 ACC = 0x57000000
@@ -59,10 +62,15 @@ S_CUR_FP, S_CUR_IDX = 0x8C, 0x90
 S_NEXT_IDX, S_JUMPING, S_TARGET_FP = 0x94, 0x98, 0x9C
 S_RETRIES, S_LAST_FP, S_ENTRY_DONE = 0xA0, 0xA4, 0xA8
 S_CONSUMED, S_MSG = 0xAC, 0xBC
+S_NAME, S_FOLDER, S_SEL_PATH, S_OUT_PATH = 0x1A4, 0x1C4, 0x1CC, 0x1DC
 MSG_BYTES = 0xBC
 MSG_WORDS = MSG_BYTES // 4
 OUTBUF = 0x52E01000
 HANDLE = 0x5A000000  # a nonzero session-allocator handle inside ACC's range
+
+# The C publishes the exact output path into its own state window; the hook
+# increments the four digits at 19..22 in place before every open.
+DEFAULT_OUT = "\\DCIM\\110SIGMA\\FP000000.JPG"
 
 # firmware helpers, stubbed at scratch pages
 F_ALLOC, F_GET, F_FREE = 0xC001CF78, 0xC001D038, 0xC001D2B8
@@ -101,6 +109,7 @@ class Machine:
         self.body_size = self.syms["body_end"] - self.body_off
         self.mu = Uc(UC_ARCH_ARM, UC_MODE_ARM)
         for base, length in (
+            (STATE, 0x1000),  # fake C state: the output path the hook rewrites
             (0xC000E000, 0x20000),
             (0xC0360000, 0x10000),
             (0xC0370000, 0x10000),
@@ -124,6 +133,8 @@ class Machine:
         self.mu.mem_write(SITE_MERGE + 8, struct.pack("<I", 0xE12FFF1E))
         self.slot = CAVE + equ("SLOT_OFF")
         self.slot_bytes = equ("SLOT_WORDS") * 4
+        self.out_path = STATE + 0x300
+        self.write_out_path(DEFAULT_OUT)
         self.merge_off = self.syms["merge_start"] - self.body_off
         self.posts = []
         self.writes = []
@@ -171,6 +182,14 @@ class Machine:
 
     def slot_r(self, off):
         return struct.unpack("<I", self.mu.mem_read(self.slot + off, 4))[0]
+
+    def write_out_path(self, path):
+        data = path.encode("latin1") + b"\0"
+        assert len(data) <= 28, (path, len(data))
+        self.mu.mem_write(self.out_path, data)
+
+    def read_out_path(self):
+        return self._read_cstr(self.out_path, 28)
 
     def reset_slot(self):
         self.mu.mem_write(self.slot, b"\0" * self.slot_bytes)
@@ -245,6 +264,7 @@ class Case:
             (S_COUNT, count),
             (S_FRAMES, len(fps)),
             (S_SEL_COUNT, len(fps)),
+            (S_OUT_PATH, m.out_path),
         ):
             m.slot_w(off, value)
         for i, fp in enumerate(fps):
@@ -323,6 +343,13 @@ def test_layout():
     assert equ("S_BLEND") == 0x14
     assert equ("S_SEL_COUNT") == 0x70
     assert equ("S_SEL_FP") == 0x74
+    # captured identity + C-owned paths inside the existing 0x200-byte slot
+    assert equ("S_NAME") == 0x1A4 and equ("S_FOLDER") == 0x1C4
+    assert equ("S_SEL_PATH") == 0x1CC and equ("S_OUT_PATH") == 0x1DC
+    assert equ("S_NAME") + 4 * 8 == equ("S_FOLDER")
+    assert equ("S_FOLDER") + 4 * 2 == equ("S_SEL_PATH")
+    assert equ("S_SEL_PATH") + 4 * 4 == equ("S_OUT_PATH")
+    assert equ("S_OUT_PATH") + 4 == 0x1E0
     assert body_size <= 0x1FE0, hex(body_size)
     assert syms["task_entry"] == syms["body_start"]
     assert equ("HOOK_BSS_OFF") + equ("SLOT_OFF") + equ("SLOT_WORDS") * 4 <= 0x4000
@@ -734,11 +761,14 @@ def test_errors():
 
 
 def run_two_frame_merge(path=None):
-    """Fresh machine, N=2 add merge through encode -> one F_OPEN."""
+    """Fresh machine, N=2 add merge through encode -> one F_OPEN.
+
+    The output path lives in the fake C state window; a seeded path proves the
+    four-digit parse/carry, the default proves the 0 -> 1 increment.
+    """
     c = Case([2001, 2002], blend=0, last=2001)
     if path is not None:
-        mpath_off = c.m.syms["mpath"] - c.m.body_off
-        c.m.mu.mem_write(CAVE + mpath_off, path.encode("ascii") + b"\0")
+        c.m.write_out_path(path)
     c.transform(0, byte=1)
     c.run()
     c.transform(1, byte=1)
@@ -792,20 +822,27 @@ def test_output_name_many_collisions():
     print("multi: 12 collisions -> FP000001..FP000013, S_FILENO = 13")
 
 
-def test_output_name_six_digits():
-    # Seeded path: the six-digit parse and the 9->0 carry must both work.
+def test_output_name_tail():
+    # Seeded path: only the 4-digit tail moves; the 4-char prefix is fixed.
+    # FP12 + 3454 -> FP12 + 3455, and S_FILENO publishes the 3455 tail.
     c = run_two_frame_merge(r"\DCIM\110SIGMA\FP123454.JPG")
     assert c.m.opens == [r"\DCIM\110SIGMA\FP123455.JPG"], c.m.opens
-    assert c.m.slot_r(S_FILENO) == 123455, hex(c.m.slot_r(S_FILENO))
+    assert c.m.slot_r(S_FILENO) == 3455, hex(c.m.slot_r(S_FILENO))
 
     c = run_two_frame_merge(r"\DCIM\110SIGMA\FP000099.JPG")
     assert c.m.opens == [r"\DCIM\110SIGMA\FP000100.JPG"], c.m.opens
     assert c.m.slot_r(S_FILENO) == 100, hex(c.m.slot_r(S_FILENO))
-    print("multi: FP123455 parse and FP000099 -> FP000100 carry")
+
+    # End-user naming: the 4-char prefix `_FP0` stays and 0053 -> 0054.
+    c = run_two_frame_merge(r"\DCIM\100SIGMA\_FP00053.JPG")
+    assert c.m.opens == [r"\DCIM\100SIGMA\_FP00054.JPG"], c.m.opens
+    assert c.m.slot_r(S_FILENO) == 54, hex(c.m.slot_r(S_FILENO))
+    print("multi: FP12/3454 tail carry, FP000099 -> FP000100, _FP00053 -> _FP00054")
 
 
 def rearm(c, handle=HANDLE):
-    """Reset the merge slot to a fresh arming, keeping the same body/mpath."""
+    """Reset the merge slot to a fresh arming, keeping the same body and the
+    C-owned output path."""
     m = c.m
     for off, value in (
         (S_BLEND, 0),
@@ -827,9 +864,10 @@ def rearm(c, handle=HANDLE):
 def test_output_name_continuity():
     """Same machine: a second merge continues past the first output number.
 
-    mpath lives in the body and is incremented in place, so after a merge that
-    opened FP000001 the next merge must open FP000002, not restart at
-    FP000001.  Two captures are merged twice on one hook body.
+    S_OUT_PATH points into the C state window and the hook increments its four
+    digits in place, so after a merge that opened FP000001 the next merge must
+    open FP000002, not restart at FP000001.  Two captures are merged twice on
+    one hook body.
     """
     c = Case([2001, 2002], blend=0, last=2001, handle=HANDLE)
     c.transform(0, byte=1)
@@ -851,6 +889,7 @@ def test_output_name_continuity():
         r"\DCIM\110SIGMA\FP000002.JPG",
     ], c.m.opens
     assert c.m.slot_r(S_FILENO) == 2, hex(c.m.slot_r(S_FILENO))
+    assert c.m.read_out_path() == r"\DCIM\110SIGMA\FP000002.JPG", c.m.read_out_path()
     assert c.m.writes == [OUTBUF, OUTBUF], [hex(a) for a in c.m.writes]
     assert c.m.frees == [HANDLE, HANDLE], [hex(h) for h in c.m.frees]
     assert c.m.closes == [], c.m.closes
@@ -945,7 +984,7 @@ def main():
     test_output_name()
     test_output_name_collision()
     test_output_name_many_collisions()
-    test_output_name_six_digits()
+    test_output_name_tail()
     test_output_name_continuity()
     test_success_frees()
     test_error_frees()

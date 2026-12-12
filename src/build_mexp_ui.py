@@ -6,10 +6,10 @@
 The page is a copy of the fpSup home page structure (title row + five slots,
 paged) with its variables renamed MX_ so it cannot collide with FPSUP.BIN.
 The C sup installs it with fpsup_ui and fills the slots.  build.py appends this
-pack to the combined sup, so the default output is the v0.9.0 UI pack that the
+pack to the combined sup, so the default output is the v0.9.1 UI pack that the
 single-BIN build consumes.
 
-v0.9.0: page 1 slot 1 (Multi Exposure) is a popup-free jump/key row (key 42,
+v0.9.1: page 1 slot 1 (Multi Exposure) is a popup-free jump/key row (key 42,
 MX_Jump1=1) for the single-press On/Off toggle.  FT_MEPS has no select-all row:
 rows 1-4 are the newest four captures and row 5 is retired (kept in the pack,
 never shown).  The sup selects the visible frames by default when the capture
@@ -64,7 +64,7 @@ TEXTS = list(B.HOME_TEXTS) + [
     "Developing",
     "Done",
     "Error",
-    "v0.9.0",
+    "v0.9.1",
     "1 / 2",
     "2 / 2",
     PAGE,  # the name fpui_open() gets from this page's text table
@@ -765,7 +765,7 @@ def main():
     ap.add_argument(
         "--out",
         type=pathlib.Path,
-        default=HERE / "out" / "MultiExposure_v0.9.0_UI.BIN",
+        default=HERE / "out" / "MultiExposure_v0.9.1_UI.BIN",
     )
     a = ap.parse_args()
 

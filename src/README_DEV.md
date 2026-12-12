@@ -1,25 +1,133 @@
 # Multi Exposure for SIGMA fp
 
-## v0.9.0 one-BIN (current, camera-validated 2026-12-10)
+## v0.9.1 one-BIN (current, camera-validated 2026-12-12)
 
-v0.9.0 is the **camera-validated** one-BIN release. It builds on the
-camera-validated v0.8.2 menu-only merge and replaces the Select All row with an
-automatic capture-window selection model. The final build passed the full camera
-matrix on a physical SIGMA fp Ver.5.02 on 2026-12-10: 10 merges in one boot with
-2/3/4 frames and all four blends (Add/Average/Brightest/Darkest), the lazy
-post-merge auto re-arm flow (merge, shoot new photos, merge again with no Reset
-or reboot), MEXP.CFG persistence across battery pulls (On+Darkest survives;
-Reset->Off+Average survives), the off-page timer and warm re-entry, and the
-footer progress bar, with no freeze. The 4-frame merge keeps the camera
-unresponsive for about 15-17 s while it decodes and encodes; wait up to 60 s and
-do not pull the battery.
+v0.9.1 is the **naming-identity** release. It merges the camera's own stills
+whatever their name scheme, reads each frame by its exact folder and 8-char
+stem, and writes the result next to its sources under the first selected
+source's 4-char prefix with the next free number. All three stock sites are now
+claimed from the loader, so a normal power-off restores the stock code. Every
+v0.9.0 feature is retained: menu-only merge, automatic newest-four picker, live
+footer progress, `MEXP.CFG` persistence and the lazy post-merge re-arm.
 
-This final build differs from the older re-arm build in three ways: the parked
-merge task no longer calls the GUI progress setter (it only writes `S_T_PROG`
-and the 200 ms tick relays it to the footer), `slot_arm_merge` clears stale task
-words on every request, and every per-frame `XC_SigproJpegDecomp` object is
-released after its decode so the 8-cell allocator pool no longer exhausts (the
-root fix for the third-merge hang). See **Stability notes** below.
+Camera status (2026-12-12): the build loaded with a
+`\fpSup\LOAD.LOG` line `0A <block> 00000003 MultiExposure_v0.9.1.BIN` (`nc=3`:
+the three exclusive site claims) and merged `\DCIM\110SIGMA\_FP09281.JPG` from
+`_FP09278.JPG`, `_FP09279.JPG` and `_FP09280.JPG`. The footer read
+**Saved _FP09281.JPG**, Status read **Merged**, and the output was a 6000x4000
+baseline JPEG. All six offline suites pass.
+
+The v0.9.0 camera matrix (10 merges in one boot, 2/3/4 frames, all four blends,
+`MEXP.CFG` across battery pulls, warm re-entry, footer bar, no freeze) remains
+the functional baseline: v0.9.1 changes capture identity, output naming and site
+ownership only, not the merge engine, the picker model or the persistence path.
+
+### Camera file names (new in v0.9.1)
+
+The camera writes a still as `<4-char prefix><4 ASCII digits>.JPG`:
+
+- sRGB JPEG: `FP00` prefix, e.g. `FP009262.JPG`;
+- AdobeRGB JPEG: `_FP0` prefix, e.g. `_FP09278.JPG`;
+- `SDIM` prefix, e.g. `SDIM9263.JPG`.
+
+Both **File Numbering** modes work (Continuous and Auto Reset), and the folder
+rolls at 9999 (`100SIGMA`, `101SIGMA`, ... `999SIGMA`). Nothing is derived from
+the camera's counter: the file-open hook records the exact stem and the exact
+`<nnn>` folder of the write, so the numbering mode cannot change what is read or
+written.
+
+The file-open hook (site 3, `0xC0365FB0`) runs only on a **write** open while
+the slot is armed and a capture is pending. The basename must be exactly 13
+bytes including the NUL: an 8-char stem (4 prefix bytes plus four ASCII digits)
+and `.JPG`/`.jpg` (case-folded). A `.DNG`, a 7- or 9-char stem, or a non-numeric
+tail is ignored, and that capture keeps no name record. The hook stores:
+
+- the 8-char stem in `S_NAME` (`+0x1A4`, four 8-byte rows, index
+  `((seq-1) & 3)`);
+- the `<nnn>` folder in `S_FOLDER` (`+0x1C4`, four u16 rows, same index);
+- the numeric tail in the 8-entry `S_RING` for the Play fallback.
+
+The count hook clears the identity row for each new capture, so a rejected or
+missing open cannot inherit the record of the capture that held that index four
+shots ago. The picker rows (**FT_MEPS**) show the exact stem the hook recorded:
+`FP009262`, `_FP00053`, `SDIM9263`, `FP000000`.
+
+### Exact source paths and duplicate tails (new in v0.9.1)
+
+At Merge the C builds, inside `struct me_state`, one full source path per
+selected frame — `\DCIM\<nnn>SIGMA\<stem>.JPG`, 27 characters plus NUL in
+`sel_path[4][32]` — and one output path in `out_path[32]`. It publishes their
+addresses at `S_SEL_PATH` (`+0x1CC`, four pointers, same order as `S_SEL_FP`)
+and `S_OUT_PATH` (`+0x1DC`). The hook accepts a path pointer only inside the C
+state window `[slot-0x3000, slot-0x2000)` (`path_valid`), so a zero or stale
+pointer fails as a clean **Bad request** and never reads arbitrary RAM.
+
+The parked task reads those exact paths. The numeric template, its six-digit
+formatter (`path_num`) and the `\DCIM\110SIGMA\FP000000.JPG` seed are gone.
+Selection is keyed by capture **sequence**, not by number, so
+`111SIGMA\FP001234.JPG` and `112SIGMA\FP001234.JPG` are two independent rows
+with the same tail: both are selectable, both are read, and a tail of `0000` is
+a valid name. The numeric tails stay published in `S_SEL_FP` only for the
+camera Play fallback, which still jumps by file number.
+
+### Output naming (new in v0.9.1)
+
+The output follows the **first selected source**:
+
+- folder — that source's `<nnn>SIGMA`;
+- prefix — that source's four prefix bytes (`FP00`, `_FP0`, `SDIM`, ...);
+- number — one past the highest tail among the **selected frames that share
+  that prefix**. Selected frames with a different prefix are ignored for the
+  seed.
+
+So `_FP09278/79/80` in `110SIGMA` produce `\DCIM\110SIGMA\_FP09281.JPG`, and
+`_FP00053/_FP00058` plus `SDIM9263` produce `_FP00059.JPG` (the `SDIM` name is
+ignored). The C seeds the last used tail at digits 19..22 of `out_path`;
+`write_output` increments those digits before its first open, so the file is
+`max+1`. A collision increments again, up to `FILE_TRIES` (1000); a seed of
+9999 wraps to 0001, never 0000. Merged files still do **not** advance the
+camera's capture counter.
+
+### Footer name (new in v0.9.1)
+
+On success the footer prints **Saved <basename>**: the last 12 characters of the
+path actually written (`Saved _FP09281.JPG`, `Saved FP000001.JPG`). It no
+longer formats `S_FILENO` into six digits, so the footer always names the file
+on the card, whatever prefix the sources used.
+
+### Merge guards (new and fixed in v0.9.1)
+
+- **No numbers** — no capture identity at all (`cap_n == 0`, or
+  `sel_auto_nums == 0`). Fix: a count-hook save whose file open was rejected
+  used to leave `cap_n > 0`, so Merge armed a merge that the hook then aborted
+  with an error. It now refuses up front with the correct message.
+- **Pick 2-4** — fewer than two frames selected.
+- **No numbers** — a selection whose records left the newest-four window.
+- **Playback unsupported** — only on the Play fallback (`task_ok == 0`) when two
+  selected tails collide across folders or a tail is 0000; that flow can only
+  jump by numeric file number, so it refuses instead of arming a merge the hook
+  would abort at state 4.
+
+### Power-off restore: `svc->claim` (new in v0.9.1)
+
+The install entry claims all three sites from the Loader v4
+`svc->claim(addr, len = 8, stock_words, SL_EXCL)` **before** it writes any
+veneer:
+
+- count `0xC037D8F0`, merge `0xC0427854`, file open `0xC0365FB0`;
+- the loader journals the two stock words per site and writes them back at
+  power-off, so stock code returns on a normal power-off;
+- a site that differs from stock (a stale veneer from an earlier boot) is
+  repaired to stock before the claim is journaled, and the install then
+  repatches it;
+- a refused claim (conflict with another sup) aborts the install: no body copy,
+  no `MHF2`, and Merge reports **Enable first** because no hook is present.
+  There is still no `cave_alloc` and no second BIN.
+
+The claim count appears in the `LOADED` line of `LOAD.LOG`; `00000003` means the
+three exclusive site claims.
+
+### Retained v0.9.0 features
 
 - **Menu-only merge.** Page-1 **Merge** (slot 2, key 43) starts a parked merge
   task created at boot / UI-open (priority 28, stack `0x2000`). The task reads
@@ -29,25 +137,24 @@ root fix for the third-merge hang). See **Stability notes** below.
   off-page) drives `mexp_tick`, which polls `S_MERGE` / `S_T_PROG` and the slot
   state to update the Status row and footer. The parked merge task does **not**
   touch the GUI: it only writes `S_T_PROG`, and the 200 ms UI tick relays it to
-  the visible footer bar `MX_ProgW`. This removed the last non-UI-task GUI call.
-  The footer carries a 300x16 accent progress track at footer `(570,42)`; its
-  fill binds to `MX_ProgW` (variable index 159, 0..300 design units), driven by
-  the 200 ms tick. Status shows **Developing k/N**, then **Merged**; the footer
-  shows **Saved FPnnnnnn.JPG**. `MX_Prog` (index 157) remains the parked task's
-  silent 0..100 echo; merge start posts `MX_ProgW=0`, and `S_T_PROG`
-  40/90/100 maps to `MX_ProgW` 120/270/300.
+  the visible footer bar `MX_ProgW`. The footer carries a 300x16 accent
+  progress track at footer `(570,42)`; its fill binds to `MX_ProgW` (variable
+  index 159, 0..300 design units). Status shows **Developing k/N**, then
+  **Merged**; the footer shows **Saved <basename>**. `MX_Prog` (index 157)
+  remains the parked task's silent 0..100 echo; merge start posts `MX_ProgW=0`,
+  and `S_T_PROG` 40/90/100 maps to `MX_ProgW` 120/270/300.
 - **Single-press On/Off.** The Multi Exposure row on page 1 (slot 1, key 42)
   toggles immediately (no Off/On popup). A toggle resets the capture window and
   selection, re-arms the slot, applies the HDR/fill/bracket-off setters and
   persists the choice.
 - **Automatic picker.** FT_MEPS has **no Select All row**: rows 1-4 are the
   newest four captures and row 5 is retired (kept in the pack, never shown).
-  Every visible frame with a known FP number is selected by default when the
-  capture window changes (a new save or a late ring number); a user toggle then
-  persists while the window is unchanged. Keys 1-4 toggle one frame, and an
-  empty picker keeps a visible **No frames** row as the MENU/focus anchor. The
-  hook's 2..4 merge guard is unchanged. **Merge also runs the auto-selection**,
-  so merging right after 2-4 captures needs no picker visit.
+  Every visible frame with a known name is selected by default when the capture
+  window changes (a new save or a late name record); a user toggle then persists
+  while the window is unchanged. Keys 1-4 toggle one frame, and an empty picker
+  keeps a visible **No frames** row as the MENU/focus anchor. The hook's 2..4
+  merge guard is unchanged. **Merge also runs the auto-selection**, so merging
+  right after 2-4 captures needs no picker visit.
 - **Persisted settings.** `\fpSup\MEXP.CFG` is a 20-byte binary file (magic
   `MCF1`) the BIN creates on first boot. It stores **On/Off** and **Blend**
   (Add/Average/Brightest/Darkest). The sup reads it at boot, writes it on
@@ -56,33 +163,34 @@ root fix for the third-merge hang). See **Stability notes** below.
   by the BIN, **not a download**; deleting it resets the defaults.
 - **Lazy post-merge re-arm.** The count hook (site 1) treats the first save
   while the slot is DONE (state 3) as a fresh sequence: it atomically claims
-  3->1 (`ldrex`/`strex`, base-only form), zeroes `S_COUNT` and the 10-word ring
-  region (`0x3C..0x63`), then records that save as sequence 1. The fopen hook
-  is unchanged. No Reset or reboot is needed to keep shooting: the **Merged /
-  Saved** message stays until that next shot, and the C's refresh clears the
-  finished progress bar to 0 when the capture window changes. Error state 4
-  still requires **Reset** (it is not auto-recovered).
+  3->1 (`ldrex`/`strex`, base-only form), zeroes `S_COUNT`, the 10-word ring
+  region (`0x3C..0x63`) and the 10-word identity table (names plus folders),
+  then records that save as sequence 1. No Reset or reboot is needed to keep
+  shooting: the **Merged / Saved** message stays until that next shot, and the
+  C's refresh clears the finished progress bar to 0 when the capture window
+  changes. Error state 4 still requires **Reset** (it is not auto-recovered).
 
 One FSB4 file is the whole end-user product:
-`out/MultiExposure_v0.9.0.BIN` (239,648 bytes, SHA-256
-`8a7877a891d014ddebc1ac1b8224a7419204e170076082d4ce2df940579207cd`). It
+`out/MultiExposure_v0.9.1.BIN` (239,840 bytes, SHA-256
+`4189ff1756281945f4e4849655dc74527926651b88bcebe40b9c7c019b669175`). It
 carries the C UI/config body, the resident ARM hook, and the FT4S page pack in
 one loaded block. There is no separate UI pack to copy.
 
-- pack at file offset `0x58C0` (216,927 bytes / `0x34F5F`, 160 variables)
-- `file_len` `0x3A820` (239,648 bytes)
-- loader `block` `0x3E840` (256,064 bytes, about 250 KB) = `file_len` + `0x4000`
+- pack at file offset `0x5980` (216,927 bytes / `0x34F5F`, 160 variables)
+- hook blob ends at `0x596C`; hook body `0x168C` bytes (5772)
+- `file_len` `0x3A8E0` (239,840 bytes)
+- loader `block` `0x3E900` (256,256 bytes, about 250 KB) = `file_len` + `0x4000`
   BSS, rounded to 64 bytes
 
-The C `sup_entry()` installs the pack from `block + 0x58C0` through
+The C `sup_entry()` installs the pack from `block + 0x5980` through
 `fpui_install()`. The loader's cached block is the pack's backing store, so
 there is no copy. If the embedded install fails, the C falls back to
 `fpui_read()` on `\fpSup\UI\<sup basename>.BIN`. The split build
-(`out/MultiExposure_v0.9.0_split.BIN`, 22,680 bytes) has no pack and always
+(`out/MultiExposure_v0.9.1_split.BIN`, 22,908 bytes) has no pack and always
 takes that file path.
 
-`out/MultiExposure_v0.9.0_UI.BIN` (216,927 bytes, SHA-256
-`5e028968e801b6c7e69702ec6f46eb8dd4a7815d9132282ff5cf8d403a0e8b4c`) is
+`out/MultiExposure_v0.9.1_UI.BIN` (216,927 bytes, SHA-256
+`0c21cc2a683a6ec71fdfd190687f630e9a8135c567642540f92c687e5ef026d4`) is
 internal/test only; it is embedded by `build.py` and is not distributed. The
 release provides only the sup BIN and optional source; the fpSup loader/menu/
 card environment is a prerequisite and is not bundled.
@@ -101,9 +209,10 @@ Flow (menu-only):
 
 1. **fpSup -> Multi Exposure -> press the Multi Exposure row once** (On).
 2. Take X separate stills (2-4 to merge).
-3. Optional **Select**: FT_MEPS rows 1-4 are the newest four captures, already
-   selected by default. **OK** toggles a row; **MENU** returns. Merging without
-   visiting the picker uses the same auto-selection.
+3. Optional **Select**: FT_MEPS rows 1-4 are the newest four captures, shown by
+   their exact 8-char stem and already selected by default. **OK** toggles a
+   row; **MENU** returns. Merging without visiting the picker uses the same
+   auto-selection.
 4. **Blend** on page 1 (slot 4, key 45) -> choose Add / Average / Brightest /
    Darkest on FT_MEBL. Right/OK picks and returns; the choice is blocked
    while merging.
@@ -111,24 +220,25 @@ Flow (menu-only):
    is **no "Play to merge" step and no Playback**. The task blends the selected
    frames in selection order and writes the output while the menu stays live.
    Status shows **Developing k/N**, then **Merged**; the footer shows
-   **Saved FPnnnnnn.JPG**.
+   **Saved <basename>**.
 6. Nothing else is required to produce the file. To view it in stock Playback,
    see the rescan caveat below.
 
 The merge task, per selected frame (2-4, selection order):
 
-- read the source JPEG into a 24 MiB file-class buffer (class `0xB`) -- covers
-  the 9-15 MB source JPEGs with headroom;
+- read the exact source path (`\DCIM\<nnn>SIGMA\<stem>.JPG`) into a 24 MiB
+  file-class buffer (class `0xB`) -- covers the 9-15 MB source JPEGs with
+  headroom;
 - construct/decode via the in-place Sigpro chain;
 - frame 0 copies into the 48 MB type-9 accumulator; later frames blend in;
 - encode into the 80 MB type-9 work buffer;
-- write `\DCIM\110SIGMA\FPnnnnnn.JPG` (mode `0x402`, 1000 tries, `F_WRITE` then
+- write the C-owned output path (mode `0x402`, 1000 tries, `F_WRITE` then
   `F_DTOR(2)`, no `F_CLOSE`);
 - free acc/work/jpeg and set state 3.
 
 The success state is **Merged**. The full status set is
 `Idle / Armed / Captured n / Ready / Developing k/N / Merged / Error`.
-Sources `FP*.JPG` are read-only and kept. No PC merge, no flash writes.
+Sources are read-only and kept. No PC merge, no flash writes.
 
 **Errors.** The task publishes a short footer message: **Bad request**,
 **Open/Read failed**, **Bad size**, **Decode failed**, **Blend failed**,
@@ -137,8 +247,9 @@ Sources `FP*.JPG` are read-only and kept. No PC merge, no flash writes.
 **Fallback.** If the task cannot be created at boot (`task_ok=0`, for example a
 transient boot-thread failure), Merge arms the legacy state-5 path and the
 footer shows **"Play to merge"**: press **Play once** to run the
-camera-confirmed Play flow. The task create is also retried on the next
-page open.
+camera-confirmed Play flow. That flow jumps by numeric file number, so it
+refuses duplicate tails across folders and a 0000 tail with **Playback
+unsupported**. The task create is also retried on the next page open.
 
 **Playback / S1 hazard.** The menu-only flow never enters Playback. If you do
 open stock Playback to review a file, exit with **Play** or stay in the menu.
@@ -147,11 +258,11 @@ beneath it and require a battery pull (stock firmware hazard, camera-confirmed
 2026-12-09). In the fallback Play flow, also exit with Play, not S1.
 
 **Rescan caveat:** the camera builds its playback file list at boot. A newly
-written low-number `FPnnnnnn.JPG` may therefore not appear in an already-open
-playback view; reinsert the card (or reboot) and open playback again to rescan
-the card. The merged file is the newest file on the card and is normally at the
-**END** of the playback list. Merged files do **not** advance the camera's
-capture counter.
+written `\DCIM\<nnn>SIGMA\<stem>.JPG` may therefore not appear in an
+already-open playback view; reinsert the card (or reboot) and open playback
+again to rescan the card. The merged file is the newest file on the card and is
+normally at the **END** of the playback list. Merged files do **not** advance
+the camera's capture counter.
 
 **Settings persistence:** `\fpSup\MEXP.CFG` is created on first boot and
 updated on every toggle, blend pick and Reset. It is not part of the download.
@@ -159,27 +270,26 @@ Delete it to return to the defaults (Off, Average); a missing or unreadable
 file is recreated by the BIN. The settings are loaded during `sup_entry()`; if
 the card write fails the UI keeps working with the RAM values.
 
-**Stability notes (2026-12-10):**
+**Stability notes (2026-12-12):**
 
 - All six offline suites pass: `test_mexp_page.py`, `test_hook_sup.py`,
   `test_mexp_hook_ring.py`, `test_mexp_hook_multi.py`, `test_mexp_task.py`,
   `test_alignment.py`.
-- `test_mexp_task.py` includes a **10-repeated-merges-in-one-boot** test.
-- **No GUI progress setter in the parked task.** The parked merge task no
-  longer calls the GUI progress setter (`post_prog` / `F_POST`). It writes only
-  `S_T_PROG`; the 200 ms UI tick relays that value to the visible footer bar
-  `MX_ProgW` (0..300). This removed the last non-UI-task GUI call.
+- `test_hook_sup.py` now models the loader's claim journal: exactly three
+  exclusive claims, in site order, before any veneer, with the stock word pairs;
+  a same-boot warm install reuses the claim; a stale-veneer boot is repaired to
+  stock first and the journal keeps the real stock for power-off.
+- `test_mexp_task.py` includes a **10-repeated-merges-in-one-boot** test and the
+  exact-path cases: SDIM names, a 0000 tail, duplicate tails across folders,
+  `_FP0****` with Auto Reset, and the source-prefixed output name.
+- **No GUI progress setter in the parked task.** The parked merge task writes
+  only `S_T_PROG`; the 200 ms UI tick relays that to `MX_ProgW` (0..300).
 - **Arm clears stale task words.** `slot_arm_merge` clears the stale task
-  stage/frame/err/hb/prog words (not the buffer handles) on every new request,
-  so a fresh merge cannot read a leftover result from the previous one.
+  stage/frame/err/hb/prog words (not the buffer handles) on every new request.
 - **Sigpro decode-object free (root fix).** The `0x50`-byte
-  `XC_SigproJpegDecomp` object that `F_POOL` allocates per frame is now released
+  `XC_SigproJpegDecomp` object that `F_POOL` allocates per frame is released
   after every decode via the stock scalar deleting destructor
   `0xC0426B00(obj, r1=3)`, which returns the block to the 8-cell `OpNew` pool.
-  Previously 8 decodes (2 merges x 4 frames) exhausted the pool and the 9th
-  `F_POOL` hit the firmware fatal infinite loop, so the third merge hung at
-  **Developing 0/4**. The offline task test now models the 8-cell pool (peak <= 1
-  live, alloc == release, r1 == 3) and proves the old path exhausts at decode 9.
 - **Merge duration caveat.** During a 4-frame merge the camera is unresponsive
   for roughly **15-17 s** while it decodes and encodes. The screen can look
   stuck at **Developing k/N**, and USB/shell reads starve. Do **not** pull the
@@ -198,22 +308,49 @@ the card write fails the UI keeps working with the RAM values.
 - The parked task frees its 48 MB accumulator, 80 MB work buffer and 24 MiB
   JPEG buffer on the success and every error path, so memory returns to the
   system after each merge; a second merge works without a reboot.
-- The output search uses `FILE_TRIES = 1000` so `mpath` increments across merges
-  within a boot and restarts from the low number across a boot.
+
+**Known limitations (v0.9.1):**
+
+- **Camera unresponsive during a merge.** A 4-frame merge blocks the camera for
+  about **15-17 s** (decode + encode); wait up to **60 s** and never pull the
+  battery.
+- **S1 from Playback.** Leaving stock Playback with the half shutter can freeze
+  the custom page beneath and require a battery pull. Exit with **Play** or stay
+  in the menu.
+- **DNG is not mergeable.** The file-open hook accepts only an 8-char stem plus
+  `.JPG`/`.jpg`; a `.DNG` capture keeps no identity record and is neither
+  listed nor selectable. The merge input and output are JPEG only.
+- **Merged JPEG has no EXIF/ICC.** The output is a 6000x4000 baseline JPEG
+  written with the stock encoder and the source's Y/U/V data only; there is no
+  EXIF block and no ICC profile copied from the sources, so colour-management
+  and capture metadata are absent.
+- **Claim coverage.** `svc->claim` restores stock at a *normal* power-off. An
+  **abnormal warm restart without a power-off** can leave the three veneers
+  resident; the next sup load re-claims and repairs each site to stock before
+  repatching, so it self-heals at the next boot. If the card is removed after
+  such a restart, no sup loads to do that repair -- power-cycle once (normal
+  power-off) before pulling the card if you want the stock sites back.
+- **Playback rescan** needs a reboot or card reinsert to see a new merge.
+- **fpSup Loader v4 / Ver.5.02 only.** Not the fp L, not other firmware.
+- **RAM only.** No flash, settings or PROM writes; a power cycle restores the
+  stock firmware and the card reload re-installs the sup.
+- The 200 ms page timer keeps running invisibly off-page (no proven leave
+  event).
 
 **Layout (verified from `out/mexp_build.h` and the BIN header):**
 
 - slot at `hook_body + 0x2000` (`0x200` bytes / `0x80` words), magic MHF2;
-- hook body `0x1658` bytes (5720); the install zeroes the slot (`0xDA0 -> 0x2000`)
+- hook body `0x168C` bytes (5772); the install zeroes the slot (`0xDA0 -> 0x2000`)
   and copies the body into the loaded block's BSS;
 - block BSS `0x4000`; `struct me_state` (including the config struct, file
-  object and path) stays at or below `0x1000`;
-- pack at `0x58C0` (`0x34F5F`, 216,927 bytes); `file_len` `0x3A820`;
-  loader `block` `0x3E840` (256,064 bytes).
+  object, path and the capture identity/path tables) stays at or below `0x1000`;
+- pack at `0x5980` (`0x34F5F`, 216,927 bytes); `file_len` `0x3A8E0`;
+  loader `block` `0x3E900` (256,256 bytes).
 
-**Critical upgrade note:** v0.9.0 must be the only Multi Exposure sup. Before
+**Critical upgrade note:** v0.9.1 must be the only Multi Exposure sup. Before
 installing it, remove **all** older Multi Exposure sups and their UI packs:
 
+- v0.9.0: `\fpSup\MultiExposure_v0.9.0.BIN` (no separate UI file)
 - v0.8.2: `\fpSup\MultiExposure_v0.8.2.BIN` (no separate UI file)
 - v0.8.1: `\fpSup\MultiExposure_v0.8.1.BIN` (no separate UI file)
 - v0.8.0: `\fpSup\MultiExposure_v0.8.0.BIN` (no separate UI file)
@@ -222,35 +359,34 @@ installing it, remove **all** older Multi Exposure sups and their UI packs:
 - v0.5: `\fpSup\MultiExposure_v0.5.BIN`, `\fpSup\UI\MultiExposure_v0.5.BIN`
 
 The loader loads `\fpSup\*.BIN` in name order. If an older sup loads first, it
-patches the three sites and v0.9.0's warm install reuses the older body; the
-old behavior persists. v0.9.0 must be the only Multi Exposure sup. Remove
-stale `\fpSup\UI\MultiExposure_*` packs as well. v0.8.2 is the previous,
-camera-validated release; v0.8.1/v0.8.0/v0.7.0 are historical releases; the
+patches the three sites and v0.9.1's warm install reuses the older body; the
+old behavior persists. v0.9.1 must be the only Multi Exposure sup. Remove
+stale `\fpSup\UI\MultiExposure_*` packs as well. v0.9.0 and v0.8.2 are the
+previous, camera-validated releases; v0.8.1/v0.8.0/v0.7.0 are historical; the
 v0.5 restore point is untouched.
 
 Current artifacts:
 
-- `out/MultiExposure_v0.9.0.BIN` — 239648 bytes, SHA-256
-  `8a7877a891d014ddebc1ac1b8224a7419204e170076082d4ce2df940579207cd`
+- `out/MultiExposure_v0.9.1.BIN` — 239840 bytes, SHA-256
+  `4189ff1756281945f4e4849655dc74527926651b88bcebe40b9c7c019b669175`
   (one-BIN product: C + hook + embedded FT4S pack)
-- `out/MultiExposure_v0.9.0_UI.BIN` — 216927 bytes, SHA-256
-  `5e028968e801b6c7e69702ec6f46eb8dd4a7815d9132282ff5cf8d403a0e8b4c`
+- `out/MultiExposure_v0.9.1_UI.BIN` — 216927 bytes, SHA-256
+  `0c21cc2a683a6ec71fdfd190687f630e9a8135c567642540f92c687e5ef026d4`
   (internal/test FT4S pack; embedded, not shipped)
-- `out/MultiExposure_v0.9.0_split.BIN` — 22680 bytes, SHA-256
-  `f09423984875dfa91f0f6d7f484fdcccc729baa99422e7088c2c421b1eb5c6ab`
+- `out/MultiExposure_v0.9.1_split.BIN` — 22908 bytes, SHA-256
+  `11f0cabff141f13b3d3222d0888a22d00510273189164733f941d61bd9cec908`
   (emergency split fallback; no pack, reads `\fpSup\UI\...`)
 
-**Release v0.9.0 (2026-12-10; tag v0.9.0).**
+**Release v0.9.1 (2026-12-12; tag v0.9.1).**
 
-**Camera status (2026-12-10):** the final v0.9.0 build passed the full camera
-matrix on a physical SIGMA fp **Ver.5.02** on 2026-12-10: 10 merges in one boot
-with 2/3/4 frames and all four blends (Add/Average/Brightest/Darkest), the lazy
-post-merge auto re-arm flow (merge, shoot new photos, merge again with no Reset
-or reboot), MEXP.CFG persistence across battery pulls (On+Darkest survives;
-Reset->Off+Average survives), the off-page timer and warm re-entry, and the
-footer progress bar, with no freeze. The 4-frame merge keeps the camera
-unresponsive for about 15-17 s while it decodes and encodes; wait up to 60 s and
-do not pull the battery. v0.8.2 remains the previous camera-validated release.
+**Camera status (2026-12-12):** the naming path was validated on a physical
+SIGMA fp Ver.5.02: `LOAD.LOG` recorded
+`0A <block> 00000003 MultiExposure_v0.9.1.BIN`, and a 3-frame AdobeRGB merge
+(`_FP09278/79/80`) wrote `\DCIM\110SIGMA\_FP09281.JPG` with the footer reading
+**Saved _FP09281.JPG** and Status **Merged**. The output is a 6000x4000
+baseline JPEG with no EXIF/ICC. The v0.9.0 functional matrix (10 merges in one
+boot, 2/3/4 frames, four blends, persistence, re-arm) stands as the baseline for
+the unchanged engine.
 
 Offline coverage in this tree: the page test needs the Ver.5.02 firmware image
 and the fpSup loader-v4/uishare tooling checkout (the restored harness has

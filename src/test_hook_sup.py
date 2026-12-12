@@ -9,10 +9,11 @@ and publishes MHF2.  There is no cave_alloc: the test points svc->cave_alloc at
 a function that returns 0, so any accidental call would fail the install.
 
 This test builds a fake combined block (FSB4 header, the assembled hook blob at
-+0x4000), runs the install, checks the body copy / site veneers / slot / return,
-then exercises the count body and the first two merge transforms (copy +
-average).  The ring/auto-advance details live in test_mexp_hook_ring.py; the
-encoder path is in test_mexp_hook_multi.py.
++0x4000), runs the install, checks the svc->claim journal (three SL_EXCL site
+claims with the stock word pairs, a stale veneer repaired to stock) then the body
+copy / site veneers / slot / return, and exercises the count body and the first
+two merge transforms (copy + average).  The ring/auto-advance details live in
+test_mexp_hook_ring.py; the encoder path is in test_mexp_hook_multi.py.
 """
 
 import pathlib
@@ -27,20 +28,21 @@ sys.path.insert(0, str(FPSUP / "fpSup" / "fp_usb_shell"))
 from armasm import assemble, symbols  # noqa: E402
 
 try:
-    from unicorn import Uc, UC_ARCH_ARM, UC_MODE_ARM
+    from unicorn import Uc, UC_ARCH_ARM, UC_MODE_ARM, UC_HOOK_CODE
     from unicorn.arm_const import (
         UC_ARM_REG_LR,
         UC_ARM_REG_PC,
         UC_ARM_REG_R0,
         UC_ARM_REG_R1,
         UC_ARM_REG_R2,
+        UC_ARM_REG_R3,
         UC_ARM_REG_SP,
     )
 except ImportError:
     sys.exit("needs unicorn")
 
 SRC = HERE / "src" / "mexp_hook_sup.S"
-BIN = HERE / "out" / "MultiExposure_v0.9.0.BIN"
+BIN = HERE / "out" / "MultiExposure_v0.9.1.BIN"
 BUILD_H = HERE / "out" / "mexp_build.h"
 HOOK_INSTALL_OFF = 0x4000  # the combined file holds the hook install entry here
 HOOK_BSS_OFF = 0x1000  # body = block + align8(file_len) + HOOK_BSS_OFF
@@ -68,6 +70,17 @@ S_RING_COUNT, S_RING_HEAD, S_RING = 0x3C, 0x40, 0x44
 S_SEL_COUNT, S_SEL_FP = 0x70, 0x74
 S_TARGET_FP, S_JUMPING, S_RETRIES = 0x9C, 0x98, 0xA0
 S_ENTRY_DONE, S_CONSUMED, S_MSG = 0xA8, 0xAC, 0xBC
+
+# svc->claim (SL_EXCL) takes the two stock words per site.  The loader journals
+# them for power-off write-back and repairs a site that differs from stock (a
+# stale veneer from an earlier boot).  The claim must run before any veneer.
+CLAIM = 0xC0750200
+SL_EXCL = 2
+STOCK = {
+    SITE_COUNT: (0xE92D4170, 0xE24DD010),
+    SITE_MERGE: (0xE59D1044, 0xE3510000),
+    SITE_FOPEN: (0xE92D4070, 0xE1A04000),
+}
 
 
 def equ(name):
@@ -118,6 +131,17 @@ def main():
     )
     assert len(blob) >= body_off + body_size, hex(len(blob))
     assert equ("S_MSG") == 0xBC
+    assert equ("SL_EXCL") == SL_EXCL
+    # captured identity + C-owned exact paths inside the existing 0x200-byte slot
+    assert equ("S_NAME") == 0x1A4 and equ("S_FOLDER") == 0x1C4
+    assert equ("S_SEL_PATH") == 0x1CC and equ("S_OUT_PATH") == 0x1DC
+    assert equ("S_NAME") + 4 * 8 == equ("S_FOLDER")
+    assert equ("S_FOLDER") + 4 * 2 == equ("S_SEL_PATH")
+    assert equ("S_SEL_PATH") + 4 * 4 == equ("S_OUT_PATH")
+    assert equ("S_OUT_PATH") + 4 == 0x1E0
+    # The pinned resident hook: 736 B install entry, 5772 B body.
+    assert body_off == 736, body_off
+    assert body_size == 5772, body_size
 
     # --- combined one-bin layout -----------------------------------------
     sup = BIN.read_bytes()
@@ -157,6 +181,15 @@ def main():
     assert sup[name_off : name_off + len(name) + 1] == name + b"\0"
 
     pack_off, pack_size = build_defines()
+    # Pinned fresh artifact: 239840 B with the FT4S pack at 0x5980.  The C body
+    # is dense up to its last byte (15856), so the split region [48, 0x4000)
+    # ends with nothing but the builder's zero padding.
+    assert len(sup) == 239840, len(sup)
+    assert pack_off == 0x5980, hex(pack_off)
+    c_region = sup[48:HOOK_INSTALL_OFF]
+    c_len = max(i for i, ch in enumerate(c_region) if ch) + 1
+    assert c_len == 15856, c_len
+    assert c_region[c_len:] == b"\0" * (len(c_region) - c_len)
     assert pack_off > name_off + len(name) + 1, (hex(pack_off), hex(name_off))
     state_off = align_up(file_len, 8)
     assert state_off >= pack_off + pack_size, (
@@ -208,14 +241,45 @@ def main():
     mu.mem_write(SITE_MERGE + 8, struct.pack("<I", 0xE12FFF1E))
     mu.mem_write(SITE_FOPEN + 0x10, struct.pack("<I", 0xE12FFF1E))
 
-    # svc->cave_alloc returns 0 (must NEVER be called now); provide returns 0.
+    # svc->claim (recorded/answered by a code hook below), cave_alloc returns 0
+    # (must NEVER be called now), provide returns 0.
     svc = bytearray(0x100)
+    struct.pack_into("<I", svc, 8, CLAIM)
     struct.pack_into("<I", svc, 20, 0xC0750100)
     struct.pack_into("<I", svc, 56, 0xC0750180)
     mu.mem_write(SVC, bytes(svc))
+    mu.mem_write(CLAIM, struct.pack("<I", 0xE12FFF1E))  # bx lr (hook answers)
     # mov r0,#0; bx lr
     mu.mem_write(0xC0750100, struct.pack("<II", 0xE3A00000, 0xE12FFF1E))
     mu.mem_write(0xC0750180, struct.pack("<II", 0xE3A00000, 0xE12FFF1E))
+
+    # Model svc->claim: keep one claim per (addr, len, kind) this boot, exactly
+    # like the loader's journal, and repair a site that differs from the stock
+    # pair.  The 5th argument (kind) sits at [sp].
+    claims = []
+    claim_seen = set()
+    repairs = []
+
+    def claim_hook(mu_, addr, size, data):
+        if addr != CLAIM:
+            return
+        a = mu_.reg_read(UC_ARM_REG_R1)
+        n = mu_.reg_read(UC_ARM_REG_R2)
+        kind = struct.unpack("<I", mu_.mem_read(mu_.reg_read(UC_ARM_REG_SP), 4))[0]
+        stock = bytes(mu_.mem_read(mu_.reg_read(UC_ARM_REG_R3), n))
+        assert mu_.reg_read(UC_ARM_REG_R0) == SVC
+        key = (a, n, kind)
+        if key not in claim_seen:
+            claim_seen.add(key)
+            before = bytes(mu_.mem_read(a, n))
+            if before != stock:
+                mu_.mem_write(a, stock)
+                repairs.append((a, before, stock))
+            claims.append((a, n, stock, kind))
+        mu_.reg_write(UC_ARM_REG_R0, 0)  # SL_OK
+        mu_.reg_write(UC_ARM_REG_PC, mu_.reg_read(UC_ARM_REG_LR))
+
+    mu.hook_add(UC_HOOK_CODE, claim_hook)
 
     # original worker/file-open entries, and a return at the resume points
     mu.mem_write(SITE_COUNT, struct.pack("<II", 0xE92D4170, 0xE24DD010))
@@ -249,6 +313,16 @@ def main():
     copy = bytes(mu.mem_read(BODY, body_size))
     src = bytes(mu.mem_read(BLOCK + HOOK_INSTALL_OFF + body_off, body_size))
     assert copy == src, "hook body not copied into the block BSS"
+
+    # svc->claim: exactly one exclusive claim per site, before the veneers, with
+    # the stock word pair.  A cold stock install needs no repair.
+    assert len(claims) == 3, claims
+    assert [c[0] for c in claims] == [SITE_COUNT, SITE_MERGE, SITE_FOPEN], claims
+    for a, n, stock, kind in claims:
+        assert n == 8, (hex(a), n)
+        assert kind == SL_EXCL, (hex(a), kind)
+        assert stock == struct.pack("<II", *STOCK[a]), (hex(a), stock.hex())
+    assert repairs == [], repairs
 
     slot = BODY + slot_off
     slot_bytes_read = bytes(mu.mem_read(slot, slot_bytes))
@@ -289,6 +363,10 @@ def main():
     assert struct.unpack("<I", mu.mem_read(src0, 4))[0] == 0x5A5A5A5A
     site = struct.unpack("<II", mu.mem_read(SITE_COUNT, 8))
     assert site == (0xE51FF004, BODY + count_off), [hex(x) for x in site]
+    # A same-boot warm install re-claims the same sites; the loader dedupes, so
+    # the claim count stays three and nothing is repaired.
+    assert len(claims) == 3, claims
+    assert repairs == [], repairs
 
     # ---- count body: dimensions + a file pointer that must not be dereferenced
     job = bytearray(0x2000)
@@ -391,9 +469,40 @@ def main():
     assert r(S_STATE) == 2, r(S_STATE)
     assert r(S_TARGET_FP) == 300, r(S_TARGET_FP)
 
+    # ---- stale-veneer boot: claim repairs before the install repatches ------
+    # A previous boot (or the loader's power-off write-back racing a fresh load)
+    # can leave all three sites holding a veneer with a dead target.  The claim
+    # must write the stock words back before the install's own patch, so the
+    # final sites still point at this block's body and the loader's journal keeps
+    # the real stock for power-off.
+    claims.clear()
+    claim_seen.clear()
+    repairs.clear()
+    stale = 0xC0DEAD00
+    for s in (SITE_COUNT, SITE_MERGE, SITE_FOPEN):
+        mu.mem_write(s, struct.pack("<II", 0xE51FF004, stale))
+    mu.mem_write(src0, struct.pack("<I", first))  # undo the warm-install poison
+    install()
+    assert len(claims) == 3, claims
+    assert [c[0] for c in claims] == [SITE_COUNT, SITE_MERGE, SITE_FOPEN], claims
+    assert len(repairs) == 3, repairs
+    for a, before, stock in repairs:
+        assert before == struct.pack("<II", 0xE51FF004, stale), (
+            hex(a),
+            before.hex(),
+        )
+        assert stock == struct.pack("<II", *STOCK[a]), (hex(a), stock.hex())
+    for s, off in (
+        (SITE_COUNT, count_off),
+        (SITE_MERGE, merge_off),
+        (SITE_FOPEN, fopen_off),
+    ):
+        site = struct.unpack("<II", mu.mem_read(s, 8))
+        assert site == (0xE51FF004, BODY + off), [hex(x) for x in site]
+
     print(
         f"hook one-bin: in-block install @+{body_off:#x}, body {body_size} B, "
-        f"slot @+{slot_off:#x}, count/ring, entry/copy/average/message"
+        f"slot @+{slot_off:#x}, count/ring, entry/copy/average/message, claims"
     )
 
 

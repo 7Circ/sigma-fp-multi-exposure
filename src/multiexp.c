@@ -1,5 +1,5 @@
 /*
- * Multi Exposure, v0.9.0: one fpSup jump row + a multi-page submenu, and one
+ * Multi Exposure, v0.9.1: one fpSup jump row + a multi-page submenu, and one
  * combined FSB4 file with the resident capture/merge hook and its UI pack.
  *
  * The fpSup page gets one "Multi Exposure" SL_ROW_JUMP row.  Its open()
@@ -10,13 +10,14 @@
  *      (Idle/Armed/Captured/Ready/Developing/Merged)
  *   2  Reset
  *
- * v0.9.0 changes:
+ * v0.9.1 changes:
  *   - Multi Exposure (page-1 slot 1, key 42) is a single-press On/Off toggle:
  *     the row is a popup-free jump/key row and does not open the Off/On popup.
  *   - FT_MEPS has no select-all row: rows 1-4 are the newest four captures and
- *     row 5 is retired (kept in the pack, never shown).  Visible frames with a
- *     known FP number are selected by default when the capture window changes;
- *     a user deselection then persists while the window stays the same.
+ *     row 5 is retired (kept in the pack, never shown).  Rows show the exact
+ *     8-char stem the file-open hook recorded; visible frames with a known
+ *     name are selected by default when the capture window changes; a user
+ *     deselection then persists while the window stays the same.
  *   - The hook's 2..4 merge guard is unchanged.
  *   - On/Off and Blend persist in \fpSup\MEXP.CFG, created by the BIN on first
  *     boot (binary, magic "MCF1").  A missing/invalid file or a failed card
@@ -40,13 +41,16 @@
  *
  * The Select row (value: "None" or "N selected") opens FT_MEPS, a dedicated
  * popup-free page: rows 1-4 are the newest four captures (row 5 is retired:
- * kept in the pack and never shown).  When the capture window changes, every
- * visible frame with a known FP number is selected by default; a user toggle
- * persists while the window stays the same.  OK toggles one frame in the merge
- * set and stays on the picker; MENU returns.  The selection is the only merge
- * count; there is no separate frame-target row.  The sup writes the selected FP
- * numbers and their count to the MHF2 slot; the resident hook jumps between
- * them and blends them in selection order.
+ * kept in the pack and never shown) and each row shows the capture's exact
+ * 8-char stem.  When the capture window changes, every visible frame with a
+ * known name is selected by default; a user toggle persists while the window
+ * stays the same.  OK toggles one frame in the merge set and stays on the
+ * picker; MENU returns.  The selection is the only merge count; there is no
+ * separate frame-target row.  The sup publishes each selected frame's exact
+ * \DCIM\<folder>SIGMA\<stem>.JPG path and the output path into the MHF2 slot;
+ * the parked task reads them, while the numeric tails stay for the camera
+ * Play fallback.  The selection is keyed by capture sequence, so two frames
+ * with the same four-digit tail in different folders stay distinct.
  *
  * This is the same pattern SupManager uses: fpsup_ui.c, a private page pack,
  * and variables named MX_ so nothing collides with FPSUP.BIN.
@@ -142,10 +146,12 @@ struct me_cfg {
 #define ME_FOCUS_ROW 3451u
 
 /* The MHF2 resident hook owns the slot inside the same combined FSB4 block:
- * slot = hook_body + 0x2000.  The UI writes the request (magic/blend/state and
- * the selected FP set); the hook resolves the playback entry and writes
- * capture/merge counts, the ring of recent FP numbers, the jump state and
- * results.  This table is duplicated in src/mexp_hook_sup.S, spec §1. */
+ * slot = hook_body + 0x2000.  The UI writes the request (magic/blend/state,
+ * the selected frames' exact paths and the output path, plus their numeric
+ * tails for the Play fallback); the hook resolves the playback entry and
+ * writes capture/merge counts, the ring of recent captures with their exact
+ * stems and folders, the jump state and results.  This table is duplicated in
+ * src/mexp_hook_sup.S, spec §1. */
 #define ME_SLOT_OFF    0x2000u
 #define ME_SLOT_BYTES  0x200u
 #define ME_SLOT_WORDS  0x80u
@@ -213,6 +219,19 @@ struct me_cfg {
 #define ME_SLOT_T_JPEGH   0x198u
 #define ME_SLOT_T_HB      0x19Cu
 #define ME_SLOT_T_PROG    0x1A0u
+
+/* Capture identity and merge I/O paths the hook reads back:
+ *   0x1A4  exact 8-char stems, newest four, index ((seq - 1) & 3)
+ *   0x1C4  u16 camera folder <nnn> for each stem (halfwords, same index)
+ *   0x1CC  four C-owned full source paths, same order as S_SEL_FP
+ *   0x1DC  C-owned output path; the hook increments digits 19..22 in place
+ * The hook accepts a path pointer only inside the C state window
+ * [slot-0x3000, slot-0x2000), i.e. struct me_state, so every buffer it reads
+ * lives in that struct and S_SEL_PATH/S_OUT_PATH carry its addresses. */
+#define ME_SLOT_NAME      0x1A4u
+#define ME_SLOT_FOLDER    0x1C4u
+#define ME_SLOT_SEL_PATH  0x1CCu
+#define ME_SLOT_OUT_PATH  0x1DCu
 
 /* Hook state values shared with the resident hook. */
 #define ME_HOOK_IDLE    0
@@ -383,6 +402,15 @@ struct me_state {
     int task_ok;             /* create+start both succeeded */
     uint32_t prog_posted;    /* the MX_ProgW value (raw 0..300) the GUI last accepted */
     int in_refresh;          /* refresh()/tick is posting: ignore the MX_Prog watch */
+
+    /* Capture identity and the exact merge I/O paths.  Appended after every
+     * established field so their offsets do not move; the hook reads these
+     * back by pointer, and the pointer check is satisfied because the buffers
+     * are inside this struct. */
+    char cap_name[ME_MAX_SEL][8];     /* exact 8-char stems, newest four */
+    uint16_t cap_folder[ME_MAX_SEL];  /* camera folder <nnn> of each stem */
+    char sel_path[ME_MAX_SEL][32];    /* \DCIM\<nnn>SIGMA\<stem>.JPG */
+    char out_path[32];                /* \DCIM\<nnn>SIGMA\<stem>.JPG */
 };
 
 #define ME_ALIGNED4(field) \
@@ -403,6 +431,10 @@ ME_ALIGNED4(status_text);
 ME_ALIGNED4(guide_text);
 ME_ALIGNED4(prog_text);
 ME_ALIGNED4(uipath);
+ME_ALIGNED4(cap_name);
+ME_ALIGNED4(cap_folder);
+ME_ALIGNED4(sel_path);
+ME_ALIGNED4(out_path);
 /* The hook body is copied to block + align8(file_len) + 0x1000 (HOOK_BSS_OFF);
  * this struct starts at block + align8(file_len), so it must stay below that
  * boundary or the copy would overwrite the C state. */
@@ -600,20 +632,23 @@ static void refresh(struct me_state *st);
 static void status_from_capture(struct me_state *st);
 
 /* --- capture window from the count hook's ring ------------------------ */
-/* The count hook records each save's FP number in S_RING[8] at
- * (seq - 1) & 7 and reports S_RING_COUNT.  That ring is the reliable source;
- * the UI-side directory scan only ever saw an early slice of the card.  A ring
- * entry the hook has not filled yet stays 0: cap_num returns 0, the picker
- * says "Capture N" and Merge treats the frame as having no number. */
+/* The count hook records each save's numeric tail in S_RING[8] at
+ * (seq - 1) & 7 and reports S_RING_COUNT; the file-open hook records the exact
+ * 8-char stem and the camera folder in S_NAME/S_FOLDER at (seq - 1) & 3.
+ * That name record set only holds the newest four captures, so the window is
+ * min(captured, 4, ring count) sequences.  A record the hook has not filled
+ * yet is all zero: cap_name_at reports no name and the picker says
+ * "Capture N".  cap_fp keeps the numeric tail for the playback fallback. */
 static void cap_refresh(struct me_state *st)
 {
+    volatile uint32_t *p = slot_ok(st);
     int captured = st->captured;
     int rc, k, i;
 
     if (captured < 0)
         captured = 0;
     rc = slot_ring_count(st);
-    k = captured < 8 ? captured : 8;
+    k = captured < ME_MAX_SEL ? captured : ME_MAX_SEL;
     if (k > rc)
         k = rc;
 
@@ -621,8 +656,24 @@ static void cap_refresh(struct me_state *st)
     st->cap_base = captured - k + 1;
     for (i = 0; i < k; i++) {
         int seq = st->cap_base + i;
+        uint32_t idx = ((uint32_t)(seq - 1)) & 3u;
+        uint32_t w;
 
         st->cap_fp[i] = slot_ring_num(st, seq);
+        if (!p) {
+            put_word(st->cap_name[i], 0, 0);
+            put_word(st->cap_name[i], 1, 0);
+            st->cap_folder[i] = 0;
+            continue;
+        }
+        /* names[4][8] and folders[4] are contiguous: both are read as aligned
+         * words and split here, never as an unaligned struct access. */
+        w = p[SLOTW(ME_SLOT_NAME) + idx * 2u];
+        put_word(st->cap_name[i], 0, w);
+        w = p[SLOTW(ME_SLOT_NAME) + idx * 2u + 1u];
+        put_word(st->cap_name[i], 1, w);
+        w = p[SLOTW(ME_SLOT_FOLDER) + (idx >> 1)];
+        st->cap_folder[i] = (uint16_t)((idx & 1u) ? (w >> 16) : w);
     }
 }
 
@@ -633,23 +684,42 @@ static uint32_t cap_num(struct me_state *st, int seq)
     return st->cap_fp[seq - st->cap_base];
 }
 
-/* --- selection model --------------------------------------------------- */
-static int fp_in_window(struct me_state *st, uint32_t fp)
+/* Exact 8-char stem for a sequence in the window, or 0 when the record is
+ * still all zero (the save's file open was rejected or has not run yet).
+ * Out of line: the eight-byte check is otherwise inlined at five sites and
+ * the C body has to fit the fixed 0x4000 hook split. */
+static const char *cap_name_at(struct me_state *st, int seq)
+    __attribute__((noinline));
+static const char *cap_name_at(struct me_state *st, int seq)
 {
+    const char *d;
     int i;
 
-    for (i = 0; i < st->cap_n; i++)
-        if (st->cap_fp[i] == fp)
-            return 1;
+    if (seq < st->cap_base || seq >= st->cap_base + st->cap_n)
+        return 0;
+    d = st->cap_name[seq - st->cap_base];
+    for (i = 0; i < 8; i++)
+        if (d[i])
+            return d;
     return 0;
 }
 
-static int selection_find(struct me_state *st, uint32_t fp)
+/* --- selection model --------------------------------------------------- */
+/* The selection is keyed by capture sequence, unique inside the window, so two
+ * frames with the same four-digit tail in different folders stay distinct and
+ * independently selectable.  sel_fp keeps each frame's numeric tail for the
+ * playback fallback. */
+static int seq_in_window(struct me_state *st, int seq)
+{
+    return seq >= st->cap_base && seq < st->cap_base + st->cap_n;
+}
+
+static int selection_find(struct me_state *st, int seq)
 {
     int i;
 
     for (i = 0; i < st->sel_count; i++)
-        if (st->sel_fp[i] == fp)
+        if (st->sel_seq[i] == seq)
             return i;
     return -1;
 }
@@ -698,8 +768,8 @@ static int sel_start(struct me_state *st)
     return count > (int)ME_MAX_SEL ? count - ((int)ME_MAX_SEL - 1) : 1;
 }
 
-/* Default selection: every visible frame with a known number is selected
- * whenever the capture window changes (a save, or a late ring number).  A
+/* Default selection: every visible frame with a known name is selected
+ * whenever the capture window changes (a save, or a late name record).  A
  * user toggle persists while the window stays the same. */
 static void selection_default(struct me_state *st)
 {
@@ -712,7 +782,7 @@ static void selection_default(struct me_state *st)
     for (k = 0; k < (int)ME_MAX_SEL; k++) {
         int seq = start + k;
 
-        if (seq >= 1 && seq <= count && cap_num(st, seq) != 0u)
+        if (seq >= 1 && seq <= count && cap_name_at(st, seq))
             nums++;
     }
     if (st->cap_base == st->sel_auto_base && st->cap_n == st->sel_auto_n &&
@@ -724,14 +794,10 @@ static void selection_default(struct me_state *st)
 
     for (k = 0; k < (int)ME_MAX_SEL; k++) {
         int seq = start + k;
-        uint32_t fp;
 
-        if (seq < 1 || seq > count)
+        if (seq < 1 || seq > count || !cap_name_at(st, seq))
             continue;
-        fp = cap_num(st, seq);
-        if (fp == 0u)
-            continue;
-        st->sel_fp[n] = fp;
+        st->sel_fp[n] = cap_num(st, seq);
         st->sel_seq[n] = seq;
         n++;
     }
@@ -739,13 +805,13 @@ static void selection_default(struct me_state *st)
     selection_sync(st);
 }
 
-/* Drop selected numbers that are no longer in the current cap window. */
+/* Drop selected sequences that are no longer in the current cap window. */
 static void selection_revalidate(struct me_state *st)
 {
     int i, j = 0;
 
     for (i = 0; i < st->sel_count; i++) {
-        if (!fp_in_window(st, st->sel_fp[i]))
+        if (!seq_in_window(st, st->sel_seq[i]))
             continue;
         st->sel_fp[j] = st->sel_fp[i];
         st->sel_seq[j] = st->sel_seq[i];
@@ -755,6 +821,7 @@ static void selection_revalidate(struct me_state *st)
     selection_sync(st);
 }
 
+static int selection_ok(struct me_state *st) __attribute__((noinline));
 static int selection_ok(struct me_state *st)
 {
     int i;
@@ -762,18 +829,35 @@ static int selection_ok(struct me_state *st)
     if (st->sel_count < 2 || st->sel_count > ME_MAX_SEL)
         return 0;
     for (i = 0; i < st->sel_count; i++)
-        if (st->sel_fp[i] == 0u || !fp_in_window(st, st->sel_fp[i]))
+        if (!cap_name_at(st, st->sel_seq[i]))
             return 0;
     return 1;
 }
 
-static void selection_toggle(struct me_state *st, int seq, uint32_t fp)
+/* The camera Play flow jumps by numeric file number and cannot address two
+ * frames whose tails collide across folders, nor a tail of 0000.  The parked
+ * task reads the exact paths instead, so only the fallback is gated. */
+static int playback_selectable(struct me_state *st)
+{
+    int i, j;
+
+    for (i = 0; i < st->sel_count; i++) {
+        if (st->sel_fp[i] == 0u)
+            return 0;
+        for (j = 0; j < i; j++)
+            if (st->sel_fp[j] == st->sel_fp[i])
+                return 0;
+    }
+    return 1;
+}
+
+static void selection_toggle(struct me_state *st, int seq)
 {
     int i, idx;
 
-    if (fp == 0u || seq < 1)
+    if (!cap_name_at(st, seq))
         return;
-    idx = selection_find(st, fp);
+    idx = selection_find(st, seq);
     if (idx >= 0) {
         for (i = idx; i + 1 < st->sel_count; i++) {
             st->sel_fp[i] = st->sel_fp[i + 1];
@@ -783,7 +867,7 @@ static void selection_toggle(struct me_state *st, int seq, uint32_t fp)
         st->sel_seq[st->sel_count - 1] = 0;
         st->sel_count--;
     } else if (st->sel_count < ME_MAX_SEL) {
-        st->sel_fp[st->sel_count] = fp;
+        st->sel_fp[st->sel_count] = cap_num(st, seq);
         st->sel_seq[st->sel_count] = seq;
         st->sel_count++;
     } else {
@@ -817,7 +901,7 @@ static void slot_zero_request(volatile uint32_t *p)
     slot_zero(p, ME_SLOT_SEL_COUNT, 1u + 5u);  /* slot keeps 5 FP words */
     slot_zero(p, ME_SLOT_PB_PTR, 10u);              /* PB_PTR..CONSUMED */
     slot_zero(p, ME_SLOT_MSG, ME_MSG_WORDS);
-    slot_zero(p, 0x178u, 0x22u);                    /* task fields + reserved */
+    slot_zero(p, 0x178u, 0x22u);   /* task fields, names, folders, paths */
 }
 
 static void slot_config(struct me_state *st)
@@ -863,14 +947,137 @@ static void slot_clear(struct me_state *st)
     slot_publish_ui(st);
 }
 
+/* Three zero-padded digits, packed as three bytes (d0 | d1<<8 | d2<<16).  The
+ * divisors come from the runtime place[] table: a constant 100/10 here would
+ * be turned into a magic-multiply sequence and the C body has to fit the fixed
+ * 0x4000 hook split.  Out of line so the two callers share one copy. */
+static uint32_t folder3(struct me_state *st, uint32_t v)
+    __attribute__((noinline));
+static uint32_t folder3(struct me_state *st, uint32_t v)
+{
+    uint32_t h = 0, t = 0;
+
+    while (v >= st->place[3]) {     /* 100 */
+        v -= st->place[3];
+        h++;
+    }
+    while (v >= st->place[4]) {     /* 10 */
+        v -= st->place[4];
+        t++;
+    }
+    return ((uint32_t)'0' + h) | (((uint32_t)'0' + t) << 8) |
+           (((uint32_t)'0' + v) << 16);
+}
+
+/* \DCIM\<nnn>SIGMA\<8-char stem>.JPG, the exact path the parked task reads
+ * back.  27 characters plus NUL, inside sel_path[32].  The stem is eight raw
+ * bytes inside a 4-aligned cap_name row, read as two packed words; every
+ * store is an aligned word (the \.JPG tail would otherwise become an
+ * unaligned str.w -- the v0.2.0 freeze). */
+static void src_path_build(char *d, uint32_t f3, const char *name)
+{
+    const uint32_t *nw = (const uint32_t *)(const void *)name;
+
+    put_word(d, 0, 0x4943445Cu);                          /* "\DCI" */
+    put_word(d, 1, 0x00005C4Du | ((f3 & 0xFFFFu) << 16)); /* "M\dd" */
+    put_word(d, 2, (f3 >> 16) | 0x47495300u);             /* "dSIG" */
+    put_word(d, 3, 0x005C414Du | ((nw[0] & 0xFFu) << 24)); /* "MA\n" */
+    put_word(d, 4, (nw[0] >> 8) | (nw[1] << 24));         /* "nnnn" */
+    put_word(d, 5, (nw[1] >> 8) | 0x2E000000u);           /* "nnn." */
+    put_word(d, 6, 0x0047504Au);                          /* "JPG\0" */
+}
+
+/* The camera stem is four prefix bytes plus four ASCII digits.  cap_name rows
+ * are word-aligned, so the prefix is one word read. */
+static uint32_t name_prefix(const char *name)
+{
+    return *(const uint32_t *)(const void *)name;
+}
+
+static uint32_t name_tail(const char *name)
+{
+    const char *t = name + 4;
+
+    return (uint32_t)(t[0] - '0') * 1000u + (uint32_t)(t[1] - '0') * 100u +
+           (uint32_t)(t[2] - '0') * 10u + (uint32_t)(t[3] - '0');
+}
+
+/* Four zero-padded ASCII digits packed little-endian, using the runtime
+ * place[] table (no integer division). */
+static uint32_t digits4(struct me_state *st, uint32_t v)
+{
+    uint32_t d = 0;
+    int i;
+
+    for (i = 0; i < 4; i++) {
+        uint32_t n = 0;
+
+        while (v >= st->place[i + 2]) {
+            v -= st->place[i + 2];
+            n++;
+        }
+        d |= ((uint32_t)('0' + n)) << (8 * i);
+    }
+    return d;
+}
+
+/* \DCIM\<nnn>SIGMA\<4-char prefix><4 digits>.JPG, the hook's output path.  The
+ * folder and prefix are the first selected frame's, so the merged result lands
+ * in its source's name system.  The four digits are the last used tail: the
+ * hook increments them before its first open, producing max+1. */
+static void out_path_build(char *d, uint32_t f3, uint32_t prefix, uint32_t num)
+{
+    put_word(d, 0, 0x4943445Cu);                          /* "\DCI" */
+    put_word(d, 1, 0x00005C4Du | ((f3 & 0xFFFFu) << 16)); /* "M\dd" */
+    put_word(d, 2, (f3 >> 16) | 0x47495300u);             /* "dSIG" */
+    put_word(d, 3, 0x005C414Du | ((prefix & 0xFFu) << 24)); /* "MA\n" */
+    put_word(d, 4, (prefix >> 8) | (num << 24));          /* "nnnn" */
+    put_word(d, 5, (num >> 8) | 0x2E000000u);             /* "nnn." */
+    put_word(d, 6, 0x0047504Au);                          /* "JPG\0" */
+}
+
 static int slot_arm_merge(struct me_state *st, int task)
 {
     volatile uint32_t *p;
-    int i;
+    int i, f0;
+    uint32_t prefix, last;
 
     hook_check(st);
     if (!st->hook_present || !st->enabled || !selection_ok(st))
         return 0;
+
+    /* Exact per-frame source paths and the output path, built into this
+     * struct before the pointers are published.  The hook accepts a path
+     * pointer only from [slot-0x3000, slot-0x2000), i.e. from me_state, so
+     * these buffers must stay here.  S_SEL_FP keeps the numeric tails for the
+     * camera Play fallback; duplicate tails across folders are distinct here. */
+    for (i = 0; i < st->sel_count; i++) {
+        int seq = st->sel_seq[i];
+        int f = seq - st->cap_base;
+
+        src_path_build(st->sel_path[i], folder3(st, st->cap_folder[f]),
+                       st->cap_name[f]);
+    }
+    /* The output follows the first selected source's folder and 4-char
+     * prefix.  The next free tail is one past the highest selected tail that
+     * shares that prefix (mixed prefixes ignore the other names).  write_output
+     * increments the digits before its first open, so seed the last used tail;
+     * a max of 9999 wraps the increment to 0001, not 0000. */
+    f0 = st->sel_seq[0] - st->cap_base;
+    prefix = name_prefix(st->cap_name[f0]);
+    last = name_tail(st->cap_name[f0]);
+    for (i = 1; i < st->sel_count; i++) {
+        int f = st->sel_seq[i] - st->cap_base;
+        uint32_t t;
+
+        if (name_prefix(st->cap_name[f]) != prefix)
+            continue;
+        t = name_tail(st->cap_name[f]);
+        if (t > last)
+            last = t;
+    }
+    out_path_build(st->out_path, folder3(st, st->cap_folder[f0]), prefix,
+                   digits4(st, last >= 9999u ? 0u : last));
 
     p = hook_slot(st);
     if (!p)
@@ -889,6 +1096,12 @@ static int slot_arm_merge(struct me_state *st, int task)
         p[SLOTW(ME_SLOT_SEL_FP) + i] = 0;
     for (i = 0; i < st->sel_count; i++)
         p[SLOTW(ME_SLOT_SEL_FP) + i] = st->sel_fp[i];
+    for (i = 0; i < ME_MAX_SEL; i++) /* clear the whole path pointer array */
+        p[SLOTW(ME_SLOT_SEL_PATH) + i] = 0;
+    for (i = 0; i < st->sel_count; i++)
+        p[SLOTW(ME_SLOT_SEL_PATH) + i] =
+            (uint32_t)(uintptr_t)st->sel_path[i];
+    p[SLOTW(ME_SLOT_OUT_PATH)] = (uint32_t)(uintptr_t)st->out_path;
     p[SLOTW(ME_SLOT_PB_PTR)] = 0;   /* the hook resolves it in playback */
     p[SLOTW(ME_SLOT_CUR_FP)] = 0;
     p[SLOTW(ME_SLOT_CUR_IDX)] = 0xFFFFFFFFu;
@@ -1071,54 +1284,29 @@ static void guide_from_slot(struct me_state *st)
     st->guide_text[i] = 0;
 }
 
-/* The merge-success footer: "Saved FPnnnnnn.JPG", where the six digits are the
- * numeric file number the hook published at ME_SLOT_FILENO (its merge output is
- * \DCIM\110SIGMA\FPnnnnnn.JPG).  Format with the place[] subtraction table,
- * like name_build: no integer division and no libcall.  A zero value means the
- * hook published no name (its fallback), so say just "Saved" instead of
- * inventing digits; values past six digits clamp to 999999.  "Saved
- * FP000001.JPG" is 18 characters plus NUL, inside guide_text[32]. */
+/* The merge-success footer: "Saved <basename>", where the basename is the last
+ * 12 characters of the C-owned output path (the 8-char stem plus ".JPG").  The
+ * hook rewrites the four digits in place before each open, so this is the name
+ * actually written; the prefix is whatever the first source used.  No number
+ * formatting happens here, and S_FILENO is not consulted.  Byte stores keep
+ * every guide_text access safe (the path's 15-byte offset is not word
+ * aligned).  "Saved " + 12 characters + NUL is 19 bytes, inside
+ * guide_text[32]. */
 static void guide_saved(struct me_state *st)
 {
-    volatile uint32_t *p = slot_ok(st);
-    uint32_t num = p ? p[SLOTW(ME_SLOT_FILENO)] : 0u;
-    uint32_t lo = 0, hi = 0;
+    volatile char *d = st->guide_text + 6;
+    const volatile char *s = st->out_path + 15;
     int i;
 
-    if (num == 0u) {
-        st->guide_text[0] = 'S';
-        st->guide_text[1] = 'a';
-        st->guide_text[2] = 'v';
-        st->guide_text[3] = 'e';
-        st->guide_text[4] = 'd';
-        st->guide_text[5] = 0;
-        return;
-    }
-    if (num > 999999u)
-        num = 999999u;
-
-    /* Six zero-padded digits, packed into two words so every store to
-     * guide_text is aligned: no unaligned word access. */
-    for (i = 0; i < 6; i++) {
-        uint32_t dig = 0;
-        uint32_t ch;
-
-        while (num >= st->place[i]) {
-            num -= st->place[i];
-            dig++;
-        }
-        ch = (uint32_t)('0' + dig);
-        if (i < 4)
-            lo |= ch << (8 * i);
-        else
-            hi |= ch << (8 * (i - 4));
-    }
-
     put_word(st->guide_text, 0, 0x65766153u);            /* "Save" */
-    put_word(st->guide_text, 1, 0x50462064u);            /* "d FP" */
-    put_word(st->guide_text, 2, lo);                     /* digits 1-4 */
-    put_word(st->guide_text, 3, hi | 0x4A2E0000u);       /* digits 5-6, ".J" */
-    put_word(st->guide_text, 4, 0x00004750u);            /* "PG\0\0" */
+    st->guide_text[4] = 'd';
+    st->guide_text[5] = ' ';
+    /* Volatile byte accesses: the path offset 15 is not word aligned and the
+     * compiler would otherwise fold this into ldr.w/str.w (the v0.2.0 class
+     * of unaligned access the alignment test rejects). */
+    for (i = 0; i < 12; i++)
+        d[i] = s[i];
+    st->guide_text[18] = 0;
 }
 
 static const char *footer_text(struct me_state *st)
@@ -1345,25 +1533,17 @@ static void slot_blank(struct me_state *st, uint32_t k)
     post_i(st, V_TON(k), 0);
 }
 
-/* "FPnnnnnn" from the ring number, or "Capture N" before the ring probe has
- * produced a number.  Same place[] subtraction as the guide: no division. */
-static void name_build(struct me_state *st, char *d, int seq, uint32_t num)
+/* The 8-char capture stem (FP009262, SDIM9263, ...) for a sequence in the
+ * window, or "Capture N" while the file-open hook has not filled the record.
+ * A stem is exactly eight bytes with no terminator in the slot. */
+static void name_build(struct me_state *st, char *d, int seq)
 {
+    const char *name = cap_name_at(st, seq);
     int i;
 
-    if (num != 0) {
-        if (num > 999999u)
-            num = 999999u;
-        d[0] = 'F';
-        d[1] = 'P';
-        for (i = 0; i < 6; i++) {
-            uint32_t dig = 0;
-            while (num >= st->place[i]) {
-                num -= st->place[i];
-                dig++;
-            }
-            d[2 + i] = (char)('0' + dig);
-        }
+    if (name) {
+        for (i = 0; i < 8; i++)
+            d[i] = name[i];
         d[8] = 0;
     } else {
         d[0] = 'C';
@@ -1412,10 +1592,11 @@ static void blend_page_open(struct me_state *st);
 static uint32_t blend_key(uintptr_t desc);
 
 /* FT_MEPS: rows 1..4 are the newest four capture sequences.  Each row shows
- * its FP number from the count hook's ring ("Capture N" when the slot is still
- * 0), a "*" when selected.  OK toggles and stays on the page; MENU is the only
- * way back.  With no captures row 1 stays visible as the focus/MENU anchor;
- * row 5 is retired: kept in the pack and never shown. */
+ * the exact 8-char stem the file-open hook recorded ("Capture N" when the
+ * record is still all zero) and a "*" when that sequence is selected.  OK
+ * toggles and stays on the page; MENU is the only way back.  With no captures
+ * row 1 stays visible as the focus/MENU anchor; row 5 is retired: kept in the
+ * pack and never shown. */
 static void select_page_fill(struct me_state *st)
 {
     int count = st->captured;
@@ -1426,13 +1607,11 @@ static void select_page_fill(struct me_state *st)
         int seq = start + (int)k - 1;
 
         if (seq >= 1 && seq <= count) {
-            uint32_t num = cap_num(st, seq);
-
-            name_build(st, st->ring_name[k - 1u], seq, num);
+            name_build(st, st->ring_name[k - 1u], seq);
             post_i(st, S_VISIBLE(k), 1);
             post_s(st, S_N(k), st->ring_name[k - 1u]);
             post_s(st, S_A(k),
-                   num != 0u && selection_find(st, num) >= 0
+                   selection_find(st, seq) >= 0
                        ? st->sel_text
                        : txt(st, T_BLANK));
         } else {
@@ -1608,7 +1787,7 @@ static uint32_t prog_key(uintptr_t desc)
  * posts it.  The tick stays light: no row loop, no page/text repaint.
  *
  *   6/7  Developing k/N from S_MERGE, bar from S_T_PROG (x3 -> MX_ProgW)
- *   3    Merged / "Saved FPnnnnnn.JPG", bar 300
+ *   3    Merged / "Saved <basename>", bar 300
  *   4    Error and the task's slot-0xB4 text (bar keeps its last value)
  *   2/5  the legacy playback states: left to the playback/refresh paths
  */
@@ -1671,6 +1850,11 @@ static uint32_t mexp_tick(uintptr_t desc)
     return 0;
 }
 
+/* The compiled body must fit the fixed 0x4000 hook split.  refresh() is the
+ * size hot spot because -O2 unrolls the five-slot row loop and its
+ * three-item value loops; minsize keeps the same logic in a loop.
+ */
+static void refresh(struct me_state *st) __attribute__((minsize));
 static void refresh(struct me_state *st)
 {
     uint32_t k;
@@ -1838,9 +2022,10 @@ static void merge_start(struct me_state *st)
         refresh(st);
         return;
     }
-    /* No ring numbers (or nothing selected) is a numbers problem first; the
-     * picker cannot produce an FP number without the hook's ring. */
-    if (st->cap_n == 0) {
+    /* No named capture is a numbers problem first: a count-hook save whose
+     * file open was rejected (SDIM prefix, odd stem) leaves the name record
+     * all zero, so cap_n can be positive while nothing is selectable. */
+    if (st->cap_n == 0 || st->sel_auto_nums == 0) {
         st->merge_error = 1;
         guide_set(st, "No numbers");
         status_set(st, ST_ERROR);
@@ -1857,6 +2042,17 @@ static void merge_start(struct me_state *st)
     if (!selection_ok(st)) {
         st->merge_error = 1;
         guide_set(st, "No numbers");
+        status_set(st, ST_ERROR);
+        refresh(st);
+        return;
+    }
+    /* The Play fallback (task_ok = 0) can only jump by numeric file number:
+     * it cannot address two frames whose tails collide across folders, nor a
+     * name whose tail is 0000.  Refuse cleanly instead of arming a merge the
+     * hook would abort at state 4. */
+    if (!st->task_ok && !playback_selectable(st)) {
+        st->merge_error = 1;
+        guide_set(st, "Playback unsupported");
         status_set(st, ST_ERROR);
         refresh(st);
         return;
@@ -1893,12 +2089,8 @@ static uint32_t meps_key(uintptr_t desc)
         int start = sel_start(st);
         int seq = start + (int)key - 1;
 
-        if (seq >= 1 && seq <= count) {
-            uint32_t fp = cap_num(st, seq);
-
-            if (fp != 0u)
-                selection_toggle(st, seq, fp);
-        }
+        if (seq >= 1 && seq <= count)
+            selection_toggle(st, seq);
         select_page_fill(st);
         refresh(st);
     }
@@ -2032,7 +2224,7 @@ static int mexp_open(void *arg)
     return fpui_open(st->svc, txt(st, T_PAGE));
 }
 
-/* "\fpSup\MultiExposure_v0.9.0.BIN" -> "\fpSup\UI\..." */
+/* "\fpSup\MultiExposure_v0.9.1.BIN" -> "\fpSup\UI\..." */
 static int ui_path(char *out, const char *self)
 {
     uint32_t n = 0;

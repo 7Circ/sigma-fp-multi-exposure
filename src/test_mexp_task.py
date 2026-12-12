@@ -7,6 +7,13 @@ that reads the selected JPEGs, decodes them, blends, encodes and writes the
 result, publishing progress through S_T_PROG (the C's page tick posts the
 visible bar) and the completion text through slot 0xB4.
 
+The task reads the C-owned exact source paths at S_SEL_PATH, validates each
+pointer against the C state window (slot-0x3000, 0x1000 bytes) and writes the
+C-owned output path at S_OUT_PATH (four digits at 19..22), so a fake C state is
+mapped just before the body and seeded with exact paths.  The numeric S_SEL_FP
+array is no longer read: tail 0000 is a valid capture, and the output basename
+follows the source prefix (_FP00053 -> _FP00054).
+
 The firmware calls are stubs behind a unicorn code hook.  They record the
 allocation order (budget sizes), the frees (handle + pointer), the file paths
 and modes, the read/size/decode results, the encoder chain and the writer.  A
@@ -43,6 +50,9 @@ except ImportError:
 
 SRC = HERE / "src" / "mexp_hook_sup.S"
 CAVE = 0xC0730000
+# The C's struct me_state is slot-0x3000, i.e. body-0x1000: place the fake C
+# state immediately before the cave that holds the body.
+STATE = CAVE - 0x1000
 WORK = 0xC3400000
 ACC = 0xC3500000
 JPEG = 0xC3600000
@@ -99,6 +109,7 @@ S_ACC, S_HANDLE = 0x18, 0x2C
 LEGACY_ACC = 0x11111111
 LEGACY_HANDLE = 0x22222222
 S_SEL_COUNT, S_SEL_FP = 0x70, 0x74
+S_SEL_PATH, S_OUT_PATH = equ("S_SEL_PATH"), equ("S_OUT_PATH")
 S_PROG_NAME, S_TEXT_PTR = 0xB0, 0xB4
 S_T_STAGE, S_T_FRAME, S_T_ERR = equ("S_T_STAGE"), equ("S_T_FRAME"), equ("S_T_ERR")
 S_T_WORK, S_T_WORKH = equ("S_T_WORK"), equ("S_T_WORKH")
@@ -107,10 +118,18 @@ S_T_JPEG, S_T_JPEGH = equ("S_T_JPEG"), equ("S_T_JPEGH")
 S_T_HB, S_T_PROG = equ("S_T_HB"), equ("S_T_PROG")
 
 
+DEFAULT_OUT = "\\DCIM\\110SIGMA\\FP000000.JPG"
+
+
+def default_path(fp, folder="110", prefix="FP00"):
+    """Exact camera path for a 4-digit tail: <prefix><4 digits>.JPG."""
+    return f"\\DCIM\\{folder}SIGMA\\{prefix}{fp:04d}.JPG"
+
+
 class Task:
     """One slot + body with fresh firmware state."""
 
-    def __init__(self, sel, blend=1):
+    def __init__(self, sel, blend=1, paths=None, out_path=DEFAULT_OUT):
         assert 0 <= len(sel) <= 5
         defines = [f"SIZE=0x{SIZE:X}", f"COPYBLK=0x{SIZE // 32:X}"]
         self.blob = assemble(SRC, defines)
@@ -119,6 +138,7 @@ class Task:
         self.body_size = self.syms["body_end"] - b0
         self.mu = mu = Uc(UC_ARCH_ARM, UC_MODE_ARM)
         for base, length in (
+            (STATE, 0x1000),  # fake C state: exact paths, output path
             (CAVE, 0x10000),
             (WORK, 0x1000),
             (ACC, 0x1000),
@@ -138,6 +158,26 @@ class Task:
         mu.mem_write(CAVE, self.blob[b0 : b0 + self.body_size])
         mu.mem_write(STOP, struct.pack("<I", 0xEAFFFFFE))
         self.slot = CAVE + equ("SLOT_OFF")
+
+        # Exact source/output paths live in the mapped C state window; the slot
+        # only carries their pointers, exactly as the C publishes them.  The C
+        # always publishes four source records, so pad a short selection.
+        self.out_path = STATE + 0x300
+        self.path_base = STATE + 0x100
+        base_paths = (
+            list(paths) if paths is not None else [default_path(fp) for fp in sel]
+        )
+        assert len(base_paths) == len(sel), (len(base_paths), len(sel))
+        self.all_paths = base_paths + [
+            default_path(i + 1) for i in range(4 - len(base_paths))
+        ]
+        for i, path in enumerate(self.all_paths):
+            data = path.encode("latin1") + b"\0"
+            assert len(data) <= 28, (path, len(data))
+            mu.mem_write(self.path_base + 0x40 * i, data)
+        data = out_path.encode("latin1") + b"\0"
+        assert len(data) <= 28, (out_path, len(data))
+        mu.mem_write(self.out_path, data)
 
         # allocator state
         self.allocs = []  # (size, handle)
@@ -212,6 +252,11 @@ class Task:
         self._w(S_SEL_COUNT, len(sel))
         for i, fp in enumerate(sel):
             self._w(S_SEL_FP + 4 * i, fp)
+        self.sel_paths = self.all_paths[: len(sel)]
+        for i in range(4):
+            ptr = self.path_base + 0x40 * i if i < len(sel) else 0
+            self._w(S_SEL_PATH + 4 * i, ptr)
+        self._w(S_OUT_PATH, self.out_path)
         self._w(S_PROG_NAME, self.name)
         self._w(S_TEXT_PTR, self.text)
         # sentinels: the task must own only the S_T_* pairs
@@ -404,13 +449,13 @@ def expect_pool_balanced(t):
     assert all(r1 == 3 for _obj, r1 in t.sigpro_release_args), t.sigpro_release_args
 
 
-def expect_success(t, sel, blend):
+def expect_success(t, blend, fp=1, out=None):
     """Assert the full success contract for one N/blend combination."""
-    n = len(sel)
+    n = len(t.sel_paths)
     t.run()
     assert t.r(S_STATE) == 3, hex(t.r(S_STATE))
     assert t.r(S_MERGE) == n, (n, t.r(S_MERGE))
-    assert t.r(S_FILENO) == 1, hex(t.r(S_FILENO))
+    assert t.r(S_FILENO) == fp, hex(t.r(S_FILENO))
     assert t.r(S_T_STAGE) == 7, hex(t.r(S_T_STAGE))
     assert t.r(S_T_ERR) == 0, hex(t.r(S_T_ERR))
     assert t.r(S_T_PROG) == 100, hex(t.r(S_T_PROG))
@@ -454,9 +499,11 @@ def expect_success(t, sel, blend):
 
     # source paths in selection order, then the write open(s)
     reads = [p for m, p in t.opens if m == 1]
-    assert reads == [f"\\DCIM\\110SIGMA\\FP{fp:06d}.JPG" for fp in sel], reads
+    assert reads == list(t.sel_paths), reads
     writes = [p for m, p in t.opens if m == 0x402]
     assert writes, "no write open"
+    if out is not None:
+        assert writes == [out], writes
 
     # exactly one write of the encoded size; the writer's dtor is the only
     # dtor after the reads (one per read + one for the write)
@@ -485,7 +532,7 @@ def expect_success(t, sel, blend):
 def test_success_matrix():
     for blend in (0, 1, 2, 3):
         for sel in ([2001, 2002], [2001, 2002, 2003], [2001, 2002, 2003, 2004]):
-            expect_success(Task(sel, blend), sel, blend)
+            expect_success(Task(sel, blend), blend)
     print("task: N=2/3/4 x add/average/brightest/darkest succeed")
 
 
@@ -508,11 +555,116 @@ def expect_error(t, err, text, frees=()):
 
 
 def test_bad_request():
-    for sel in ([2001], [2001, 2002, 2003, 2004, 2005], [0, 2002], [2001, 0, 2003]):
+    for sel in ([2001], [2001, 2002, 2003, 2004, 2005]):
         t = Task(sel)
         expect_error(t, 1, "Bad request")
         assert t.allocs == [] and t.opens == []
-    print("task: bad count/zero fp -> err 1, nothing allocated")
+    print("task: bad count -> err 1, nothing allocated")
+
+
+def test_exact_paths():
+    """The task reads the C-owned exact paths, not a numeric template."""
+    # SDIM/auto-reset style names: the numeric S_SEL_FP tails are unrelated to
+    # the names and the 0000 tail is a valid capture (never a bad request).
+    paths = [
+        "\\DCIM\\111SIGMA\\SDIM9263.JPG",
+        "\\DCIM\\112SIGMA\\ABCD0000.JPG",
+    ]
+    t = Task([9263, 0], paths=paths, out_path="\\DCIM\\111SIGMA\\FP000000.JPG")
+    expect_success(t, 1)
+    assert t.r(S_FILENO) == 1
+    writes = [p for m, p in t.opens if m == 0x402]
+    assert writes == ["\\DCIM\\111SIGMA\\FP000001.JPG"], writes
+
+    # duplicate tail across folders: same number, different exact files, and
+    # the numeric array is ignored even when it matches neither name
+    paths = [
+        "\\DCIM\\111SIGMA\\SDIM1234.JPG",
+        "\\DCIM\\112SIGMA\\ABCD1234.JPG",
+    ]
+    t = Task([9999, 8888], paths=paths)
+    expect_success(t, 1)
+    reads = [p for m, p in t.opens if m == 1]
+    assert reads == paths, reads
+    # the end-user File Name `_FP0****` with File Numbering Auto Reset: the
+    # exact `_FP00053` stems in a 100SIGMA folder are read verbatim, and the
+    # output path starts from that folder with the FP prefix
+    paths = [
+        "\\DCIM\\100SIGMA\\_FP00053.JPG",
+        "\\DCIM\\100SIGMA\\_FP00054.JPG",
+    ]
+    t = Task([53, 54], paths=paths, out_path="\\DCIM\\100SIGMA\\FP000000.JPG")
+    expect_success(t, 1)
+    reads = [p for m, p in t.opens if m == 1]
+    assert reads == paths, reads
+    writes = [p for m, p in t.opens if m == 0x402]
+    assert writes == ["\\DCIM\\100SIGMA\\FP000001.JPG"], writes
+
+    # The C seeds the last used tail in the first source's prefix; the writer's
+    # pre-open increment produces the next free name and publishes its tail.
+    paths = [
+        "\\DCIM\\100SIGMA\\_FP00053.JPG",
+        "\\DCIM\\112SIGMA\\SDIM9263.JPG",
+    ]
+    t = Task([53, 9263], paths=paths, out_path="\\DCIM\\100SIGMA\\_FP00053.JPG")
+    expect_success(t, 1, fp=54, out="\\DCIM\\100SIGMA\\_FP00054.JPG")
+    saved = bytes(t.mu.mem_read(t.out_path, 28)).split(b"\0")[0].decode("latin1")
+    assert saved == "\\DCIM\\100SIGMA\\_FP00054.JPG", saved
+    print(
+        "task: exact paths are read in order; SDIM/0000/duplicate tails, "
+        "`_FP0****` and source-prefixed output work"
+    )
+
+
+def test_pointer_bounds():
+    """A zero or out-of-window path pointer is a clean Bad request."""
+    # zero S_SEL_PATH entry
+    t = Task([2001, 2002])
+    t._w(S_SEL_PATH + 4, 0)
+    expect_error(t, 1, "Bad request")
+    assert t.allocs == [] and t.opens == []
+
+    # below the C state window
+    t = Task([2001, 2002])
+    t._w(S_SEL_PATH, STATE - 4)
+    expect_error(t, 1, "Bad request")
+    assert t.allocs == [] and t.opens == []
+
+    # the first byte outside the window's exclusive upper bound
+    t = Task([2001, 2002])
+    t._w(S_SEL_PATH + 4, CAVE)
+    expect_error(t, 1, "Bad request")
+    assert t.allocs == [] and t.opens == []
+
+    # the slot itself (inside the hook body's memory, outside the C state)
+    t = Task([2001, 2002])
+    t._w(S_SEL_PATH, CAVE + equ("SLOT_OFF"))
+    expect_error(t, 1, "Bad request")
+    assert t.allocs == [] and t.opens == []
+
+    # a zero S_OUT_PATH fails the write cleanly after the merge engine ran
+    t = Task([2001, 2002])
+    t._w(S_OUT_PATH, 0)
+    expect_error(
+        t,
+        11,
+        "Write failed",
+        [(HANDLES[1], ACC), (HANDLES[0], WORK), (HANDLES[2], JPEG)],
+    )
+    assert t.prog_writes == [0, 40, 90, 95], t.prog_writes
+    assert sum(1 for m, _p in t.opens if m == 0x402) == 0
+
+    # an out-of-window S_OUT_PATH fails the same way, without touching the card
+    t = Task([2001, 2002])
+    t._w(S_OUT_PATH, STATE - 4)
+    expect_error(
+        t,
+        11,
+        "Write failed",
+        [(HANDLES[1], ACC), (HANDLES[0], WORK), (HANDLES[2], JPEG)],
+    )
+    assert sum(1 for m, _p in t.opens if m == 0x402) == 0
+    print("task: zero/out-of-window S_SEL_PATH -> err 1; S_OUT_PATH -> err 11")
 
 
 def test_alloc_failures():
@@ -823,11 +975,14 @@ def main():
     body = symbols(SRC, [f"SIZE=0x{SIZE:X}", f"COPYBLK=0x{SIZE // 32:X}"])
     assert body["task_entry"] == body["body_start"]
     assert body["body_end"] - body["body_start"] <= 0x1FE0
-    assert "tt_copy" in text and "task_path" in text
+    assert "tt_copy" in text and "path_num" not in text
+    assert equ("S_SEL_PATH") == 0x1CC and equ("S_OUT_PATH") == 0x1DC
 
     test_task_poll_claim()
     test_success_matrix()
     test_bad_request()
+    test_exact_paths()
+    test_pointer_bounds()
     test_alloc_failures()
     test_file_failures()
     test_size_cap()

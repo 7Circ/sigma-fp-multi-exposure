@@ -3,21 +3,21 @@
  *
  * Site 1  0xC037D8F0  count body
  *   counts one 6064x4042 still-JPEG save with a file object while the slot is
- *   armed (state == 1); capture_count++, last-save marker, and the ring entry
- *   S_RING[((count-1)&7)] / S_RING_COUNT / S_RING_HEAD for page 3.
+ *   armed (state == 1); capture_count++, last-save marker, the numeric ring
+ *   entry S_RING[((count-1)&7)] / S_RING_COUNT / S_RING_HEAD for page 3, and
+ *   the capture's name/folder records are cleared for the file-open hook.
  *   A save while the slot is DONE (state 3, a finished merge) first re-arms it:
  *   the first shot after a merge starts a fresh capture sequence (state 1 and
- *   count/ring cleared), so shooting continues without Reset or a reboot.
+ *   count/ring/names cleared), so shooting continues without Reset or reboot.
  *
  * Site 2  0xC0427854  full-res merge body
  *   state == 2 (merge running) feeds the 6000x4000 -> 2048x1364 playback call:
  *   allocate the 48 MB accumulator from the playback task on first use; frame 0
  *   copies source 0x52E01000 -> acc; the remaining selected frames blend into
  *   acc (add/average/brightest/darkest) in selection order, whatever the playback
- *   order; at N encode 6000x4000 into 0x52E01000; write
- *   \DCIM\110SIGMA\FPnnnnnn.JPG with a low starting number (FP000001; mode
- *   0x402, six-digit increment on collision) and publish the numeric number
- *   to S_FILENO; state = 3 done / 4 error.
+ *   order; at N encode 6000x4000 into 0x52E01000; write the C-owned output path
+ *   (S_OUT_PATH, four digits at 19..22 incremented per attempt, mode 0x402) and
+ *   publish the numeric number to S_FILENO; state = 3 done / 4 error.
  *
  *   state == 5 (wait entry) handles the playback-entry render.  The playback
  *   opens on the last shot, so cur = the ring's last capture.  If cur is also
@@ -33,9 +33,11 @@
  * Site 3  0xC0365FB0  file-open body
  *   runs the stock prologue (push r4/r5/r6/lr; mov r4,r0; mov r5,r1;
  *   mov r6,r2), then, for a write open while the slot is armed and a capture
- *   is pending, parses \...\FPnnnnnn.JPG and writes the number into the ring
- *   entry for the current capture.  Mode 1 (read) opens are ignored.  It
- *   resumes the stock function at 0xC0365FC0.
+ *   is pending, requires a 12-char basename (8-char stem + .JPG/.jpg), records
+ *   the 8-char stem in S_NAME and the <nnn> folder in S_FOLDER for the current
+ *   capture, and stores the stem's 4-digit tail in the numeric S_RING entry
+ *   (the playback fallback).  Mode 1 (read) opens are ignored.  It resumes the
+ *   stock function at 0xC0365FC0.
  *
  * Slot body+0x2000 (MHF2, 0x200 bytes):
  *   +0x00 magic  0x3246484D  +0x04 capture count  +0x08 merge count
@@ -56,10 +58,15 @@
  *   +0xB0 progress name ptr (published, unused by the task)
  *   +0xB4 completion text ptr   +0xB8 task id
  *   +0xBC playback message (0xBC mutable bytes)
- *   +0x178 merge-task fields (0x84 reserved bytes to +0x1FC):
+ *   +0x178 merge-task fields:
  *   +0x178 stage  +0x17C frame  +0x180 error  +0x184 work
  *   +0x188 work high  +0x18C acc  +0x190 acc high  +0x194 jpeg
  *   +0x198 jpeg high  +0x19C heartbeat  +0x1A0 progress
+ *   +0x1A4 name[4][8] 8-char capture stems (newest four, seq ((n-1)&3))
+ *   +0x1C4 folder[4] u16 camera folder <nnn> for each name
+ *   +0x1CC sel path[4] C-owned exact source paths, indexed like S_SEL_FP
+ *   +0x1DC out path C-owned output path (four digits at 19..22)
+ *   +0x1E0..0x1FF free
  *
  * body_start is the parked merge task's entry (task_entry).  The task polls the
  * slot for state 6, claims it as 7 and runs task_run, the menu merge engine:
@@ -72,16 +79,17 @@
  * the camera-verified Play flow (state 5).
  *
  * The merge engine is one set of routines after merge_end -- buf_alloc,
- * buf_free, read_jpeg, decode_jpeg, copy_frame, blend_frame, encode_to,
- * write_output and path_num -- and the state 2/5 body calls them.
+ * buf_free, read_jpeg, decode_jpeg, copy_frame, blend_frame, encode_to and
+ * write_output -- and the state 2/5 body calls them.
  * They preserve r4-r11 (the caller's slot and frame base) and never touch the
  * state machine; the Phase B2 task path calls the same routines.
  *
- * The entry checks all three stock sites, copies the body into this same loaded
- * block's BSS at block + align8(file_len) + HOOK_BSS_OFF, patches all three
- * sites to body + body offset, and provides "MHF2".  There is no cave_alloc and
- * no second .BIN: the loader's cached block is the body's backing store, and the
- * C struct me_state occupies the first HOOK_BSS_OFF bytes of that BSS.
+ * The entry claims all three sites from the loader (SL_EXCL, stock words for
+ * power-off write-back), then checks the stock sites, copies the body into this
+ * same loaded block's BSS at block + align8(file_len) + HOOK_BSS_OFF, patches all
+ * three sites to body + body offset, and provides "MHF2".  There is no cave_alloc
+ * and no second .BIN: the loader's cached block is the body's backing store, and
+ * the C struct me_state occupies the first HOOK_BSS_OFF bytes of that BSS.
  */
 .syntax unified
 .arm
@@ -96,6 +104,7 @@
 .equ SLOT_BYTES, 0x200
 .equ MAGIC,      0x3246484D
 .equ PROVIDE_ID, 0x3246484D
+.equ SL_EXCL,    2               @ svc->claim kind: exclusive site claim
 
 .equ S_COUNT,   0x04
 .equ S_MERGE,   0x08
@@ -149,6 +158,24 @@
 .equ S_T_JPEGH,  0x198
 .equ S_T_HB,     0x19C
 .equ S_T_PROG,   0x1A0
+
+/* Capture identity and merge I/O paths published by the C into this slot:
+ *   +0x1A4 name[4][8]   newest-four 8-char stems (exact capture names)
+ *   +0x1C4 folder[4]    u16 <nnn> of each capture's camera folder
+ *   +0x1CC sel path[4]  C-owned full source paths, same order as S_SEL_FP
+ *   +0x1DC out path     C-owned full output path; four digits at 19..22
+ * 0x1E0..0x1FF stays free.  The names and folders are contiguous (0x1A4..
+ * 0x1CB, ten words) so the lazy DONE->ARMED re-arm clears them with one loop. */
+.equ S_NAME,     0x1A4
+.equ S_FOLDER,   0x1C4
+.equ S_SEL_PATH, 0x1CC
+.equ S_OUT_PATH, 0x1DC
+
+/* The C's struct me_state is slot-0x3000 (0x1000 bytes): slot = body+0x2000
+ * and the state = body-0x1000.  The C owns every path pointer the hook reads,
+ * and these bounds prove a published pointer belongs to that window. */
+.equ C_STATE_BACK, 0x3000
+.equ C_STATE_SIZE, 0x1000
 
 .equ F_ALLOC,   0xC001CF78
 .equ F_GET,     0xC001D038
@@ -242,6 +269,9 @@
  * loader cave) also makes the warm path self-consistent: a block loaded at a
  * new address simply gets its own body.  The entry:
  *   - computes the expected body for THIS block from its file_len;
+ *   - claims all three sites (svc->claim, SL_EXCL, the stock word pair) BEFORE
+ *     any veneer is written.  The loader journals the stock for power-off and
+ *     repairs a stale veneer to stock; a refused claim aborts the install;
  *   - cold: validates the stock sites, copies body_start..body_end to the body;
  *   - warm: if count already points at this block's body and the slot magic is
  *     ours, reuse it; otherwise copy and repatch (never dereference a foreign
@@ -264,6 +294,50 @@ hook_install:
     LDA     r3, HOOK_BSS_OFF
     add     r7, r7, r3
     add     r7, r11, r7             @ r7 = expected body (never a cave)
+
+    @ Claim all three sites BEFORE any veneer is written.  The loader journals
+    @ the stock words and restores them at power-off; claiming after the patch
+    @ would make that write-back put stock over the veneer.  Claiming first also
+    @ repairs a stale veneer from an earlier boot to stock before we repatch.
+    @ r6/r7/r11 stay live; claim clobbers r0-r3/r12 only (r4-r11 are callee-saved).
+    mov     r0, r6                  @ svc
+    LDA     r1, SITE_COUNT
+    mov     r2, #8                  @ two stock words per site
+    adr     r3, stock_count
+    mov     r12, #SL_EXCL
+    sub     sp, sp, #12             @ 5th arg at [sp], keeps sp 8-byte aligned
+    str     r12, [sp]
+    ldr     r12, [r6, #8]           @ svc->claim
+    blx     r12
+    add     sp, sp, #12
+    cmp     r0, #0
+    bne     install_fail
+
+    mov     r0, r6
+    LDA     r1, SITE_MERGE
+    mov     r2, #8
+    adr     r3, stock_merge
+    mov     r12, #SL_EXCL
+    sub     sp, sp, #12
+    str     r12, [sp]
+    ldr     r12, [r6, #8]
+    blx     r12
+    add     sp, sp, #12
+    cmp     r0, #0
+    bne     install_fail
+
+    mov     r0, r6
+    LDA     r1, SITE_FOPEN
+    mov     r2, #8
+    adr     r3, stock_fopen
+    mov     r12, #SL_EXCL
+    sub     sp, sp, #12
+    str     r12, [sp]
+    ldr     r12, [r6, #8]
+    blx     r12
+    add     sp, sp, #12
+    cmp     r0, #0
+    bne     install_fail
 
     @ cold or warm?
     LDA     r4, SITE_COUNT
@@ -394,6 +468,17 @@ install_fail:
     mov     r0, #0
     pop     {r4-r11, pc}
 
+/* Stock words for svc->claim, two per site (len 8).  The loader journals these
+ * for power-off write-back, so they must be the exact stock prologues the entry
+ * validates above.  They live in the install entry (not the copied body). */
+.balign 8
+stock_count:
+    .word   0xE92D4170, 0xE24DD010
+stock_merge:
+    .word   0xE59D1044, 0xE3510000
+stock_fopen:
+    .word   0xE92D4070, 0xE1A04000
+
 /* ------------------------------------------------------------- task body */
 /* The C creates this task at body_start (T_CTSK task = body pointer) and parks
  * it here.  It polls the slot; a state-6 request is claimed as 7 and handed to
@@ -435,7 +520,9 @@ task_run:
     str     r0, [r4, #S_T_ERR]
     str     r0, [r4, #S_T_PROG]
 
-    @ 2..4 selected frames, every FP known
+    @ 2..4 selected frames, every exact source path inside the C state window.
+    @ A zero numeric S_SEL_FP tail is valid (name tail 0000), so the numeric
+    @ selection array is not part of this gate any more.
     ldr     r5, [r4, #S_SEL_COUNT]
     cmp     r5, #2
     blo     task_bad
@@ -445,8 +532,10 @@ task_run:
 tr_validate:
     cmp     r6, r5
     bge     tr_valid
-    add     r1, r4, #S_SEL_FP
-    ldr     r0, [r1, r6, lsl #2]
+    add     r1, r4, #S_SEL_PATH
+    ldr     r1, [r1, r6, lsl #2]
+    mov     r0, r4
+    bl      path_valid
     cmp     r0, #0
     beq     task_bad
     add     r6, r6, #1
@@ -496,21 +585,15 @@ tr_frame_loop:
     str     r6, [r4, #S_T_FRAME]
     str     r6, [r4, #S_T_HB]
 
-    @ stage 2: name -> read
+    @ stage 2: exact source path -> read
     mov     r0, #2
     str     r0, [r4, #S_T_STAGE]
-    add     r1, r4, #S_SEL_FP
-    ldr     r0, [r1, r6, lsl #2]
-    adr     r1, tr_path_a
-tr_path_a:
-    LDA     r3, task_path - tr_path_a
-    add     r1, r1, r3
-    bl      path_num
-
-    adr     r0, tr_path_b
-tr_path_b:
-    LDA     r3, task_path - tr_path_b
-    add     r0, r0, r3
+    add     r1, r4, #S_SEL_PATH
+    ldr     r1, [r1, r6, lsl #2]
+    mov     r0, r4
+    bl      path_valid
+    cmp     r0, #0
+    beq     task_bad
     mov     r1, r9
     LDA     r2, JPEGMAX
     bl      read_jpeg
@@ -724,6 +807,12 @@ count_rearm_zero:
     str     r0, [r3], #4
     subs    r5, r5, #1
     bne     count_rearm_zero
+    add     r3, r4, #S_NAME         @ names[4] + folders[4]: 10 contiguous words
+    mov     r5, #10
+count_rearm_names:
+    str     r0, [r3], #4
+    subs    r5, r5, #1
+    bne     count_rearm_names
 count_go:
     ldr     r12, [r4, #S_COUNT]
     add     r12, r12, #1
@@ -732,12 +821,23 @@ count_go:
 
     @ ring of capture numbers for the page-3 selection list.  The count hook
     @ only knows that a capture happened; the file-open hook below fills the
-    @ actual FP number for this ring slot once the name is known.
+    @ actual number and the exact 8-char name/folder for this capture.
     sub     r5, r12, #1
     and     r5, r5, #7
     add     r3, r4, #S_RING
     mov     r0, #0
     str     r0, [r3, r5, lsl #2]
+    @ clear this capture's name/folder so a rejected or missing open cannot
+    @ inherit the record of the capture that held this index four shots ago
+    sub     r5, r12, #1
+    and     r5, r5, #3
+    add     r3, r4, #S_NAME
+    add     r3, r3, r5, lsl #3
+    str     r0, [r3]
+    str     r0, [r3, #4]
+    add     r3, r4, #S_FOLDER
+    add     r3, r3, r5, lsl #1
+    strh    r0, [r3]
     cmp     r12, #8
     movhi   r12, #8
     str     r12, [r4, #S_RING_COUNT]
@@ -1712,9 +1812,29 @@ et_out:
     pop     {r4-r10, lr}
     bx      lr
 
-/* write_output(src, size) -> 1 on a written file.  The persisted mpath is
- * incremented before the first open (FP000001), retries up to FILE_TRIES on a
- * collision, and publishes the numeric name to S_FILENO. */
+/* path_valid(slot, ptr) -> ptr when it lies inside the C state window
+ * [slot-0x3000, slot-0x2000), else 0.  The C owns every path string the hook
+ * reads; a zero pointer (path not published for this request) or one pointing
+ * anywhere else is rejected.  Only r0-r2 are touched. */
+path_valid:
+    cmp     r1, #0
+    beq     pv_bad
+    sub     r2, r0, #C_STATE_BACK
+    cmp     r1, r2
+    blo     pv_bad
+    add     r2, r2, #C_STATE_SIZE
+    cmp     r1, r2
+    bhs     pv_bad
+    mov     r0, r1
+    bx      lr
+pv_bad:
+    mov     r0, #0
+    bx      lr
+
+/* write_output(src, size) -> 1 on a written file.  The C-owned output path at
+ * S_OUT_PATH is incremented (four digits at 19..22) before the first open,
+ * retried up to FILE_TRIES on a collision, and the numeric tail is published
+ * to S_FILENO.  A zero or out-of-window path fails without touching the card. */
 write_output:
     push    {r4-r11, lr}
     sub     sp, sp, #0x44
@@ -1722,16 +1842,18 @@ write_output:
     mov     r6, r1                  @ size
     mov     r7, sp                  @ 0x40 file object
     SLOT_BASE r4, wo_anchor, r3
-    adr     r8, wo_path
-wo_path:
-    LDA     r3, mpath - wo_path
-    add     r8, r8, r3
+    ldr     r1, [r4, #S_OUT_PATH]
+    mov     r0, r4
+    bl      path_valid
+    cmp     r0, #0
+    beq     wo_fail
+    mov     r8, r0                  @ path
     LDA     r9, FILE_TRIES
 
 wo_retry:
-    @ increment the six digits, last digit first, before the first open
+    @ increment the four digits, last digit first, before the first open
     add     r2, r8, #22
-    mov     r3, #6
+    mov     r3, #4
 wo_inc:
     ldrb    r0, [r2]
     cmp     r0, #0x39
@@ -1745,9 +1867,9 @@ wo_inc1:
     add     r0, r0, #1
     strb    r0, [r2]
 wo_go:
-    @ publish the numeric number (not ASCII): digits 17..22, no division
+    @ publish the numeric tail (not ASCII): digits 19..22, no division
     mov     r0, #0
-    mov     r3, #17
+    mov     r3, #19
 wo_num:
     ldrb    r1, [r8, r3]
     sub     r1, r1, #0x30
@@ -1809,52 +1931,6 @@ wo_fail:
 wo_out:
     add     sp, sp, #0x44
     pop     {r4-r11, lr}
-    bx      lr
-
-/* path_num(num, dst) -> dst.  Six zero-padded digits from the place table into
- * a copy of the FP path template; no division.  The task path (Phase B2) uses
- * it to build the source name from a ring number. */
-path_num:
-    push    {r4-r7, lr}
-    mov     r4, r0                  @ num
-    mov     r5, r1                  @ dst
-    LDA     r2, 999999
-    cmp     r4, r2
-    movhi   r4, r2
-
-    adr     r2, pn_path
-pn_path:
-    LDA     r3, mpath - pn_path
-    add     r2, r2, r3
-    mov     r3, #7                  @ 28-byte template incl. NUL
-pn_copy:
-    ldr     r0, [r2], #4
-    str     r0, [r5], #4
-    subs    r3, r3, #1
-    bne     pn_copy
-
-    adr     r2, pn_place_a
-pn_place_a:
-    LDA     r3, pn_place - pn_place_a
-    add     r2, r2, r3
-    add     r6, r1, #17             @ first digit
-    mov     r7, #6
-pn_digit:
-    ldr     r3, [r2], #4
-    mov     r0, #0
-pn_sub:
-    cmp     r4, r3
-    blo     pn_store
-    sub     r4, r4, r3
-    add     r0, r0, #1
-    b       pn_sub
-pn_store:
-    add     r0, r0, #0x30
-    strb    r0, [r6], #1
-    subs    r7, r7, #1
-    bne     pn_digit
-    mov     r0, r1
-    pop     {r4-r7, lr}
     bx      lr
 
 /* The task has no GUI progress post: it only publishes S_T_PROG and the C's
@@ -1950,9 +2026,10 @@ fopen_anchor:
     ldr     r11, [r7, #S_STATE]
     cmp     r11, #1
     bne     fopen_done              @ armed only
-    add     r7, r7, #S_RING
 
-    @ basename = after the last '\' (or the string start if none)
+    @ The camera names a still <4-char prefix><4 digits>.JPG, so the basename
+    @ is exactly 12 chars.  r9 = basename (after the last '\' or string start),
+    @ r8 = one past the NUL after the scan.
     mov     r9, r5
     mov     r8, r5
 fopen_scan:
@@ -1962,55 +2039,96 @@ fopen_scan:
     cmp     r11, #0
     bne     fopen_scan
 
-    ldrh    r11, [r9]               @ "FP"
-    LDA     r3, 0x5046
-    cmp     r11, r3
+    @ 8-char stem + 4-char extension, nothing else (.DNG, 7/9-char stems out)
+    sub     r11, r8, r9
+    cmp     r11, #13
     bne     fopen_done
 
-    add     r8, r9, #2
-    mov     r10, #0
-fopen_digits:
-    ldrb    r11, [r8]
-    sub     r11, r11, #0x30
-    cmp     r11, #9
-    bhi     fopen_digits_done
-    add     r10, r10, r10, lsl #2   @ n = n*10 + digit
-    add     r10, r10, r10
-    add     r10, r10, r11
-    add     r8, r8, #1
-    b       fopen_digits
-fopen_digits_done:
-    sub     r11, r8, r9             @ 2 + digit count
-    sub     r11, r11, #3            @ digit count - 1, unsigned
-    cmp     r11, #5
-    bhi     fopen_done              @ 0 digits or more than 6
-
-    ldr     r11, [r8]               @ ".JPG" / ".jpg" (case-folded)
-    LDA     r3, 0x20202000
+    ldr     r11, [r9, #8]           @ ".JPG" / ".jpg" (case-folded)
+    LDA     r3, 0x20202020
     orr     r11, r11, r3
     LDA     r3, 0x67706A2E
     cmp     r11, r3
     bne     fopen_done
 
+    @ stem[4..7] are four ASCII digits: the numeric tail for the playback ring
+    add     r8, r9, #4
+    mov     r10, #0
+    mov     r2, #4
+fopen_digits:
+    ldrb    r11, [r8], #1
+    sub     r11, r11, #0x30
+    cmp     r11, #9
+    bhi     fopen_done
+    add     r10, r10, r10, lsl #2   @ n = n*10 + digit
+    add     r10, r10, r10
+    add     r10, r10, r11
+    subs    r2, r2, #1
+    bne     fopen_digits
+
+    @ exact name: both stem words into the capture's newest-four record
+    sub     r3, r12, #1
+    and     r3, r3, #3
+    add     r2, r7, #S_NAME
+    add     r2, r2, r3, lsl #3
+    ldr     r0, [r9]
+    ldr     r1, [r9, #4]
+    str     r0, [r2]
+    str     r1, [r2, #4]
+
+    @ folder: the path component before the basename is <nnn>SIGMA; keep its
+    @ three leading digits, or 0 when the component is absent/non-numeric.
+    mov     r0, #0
+    cmp     r9, r5
+    beq     fopen_folder_store      @ basename at the string start: no folder
+    sub     r8, r9, #2              @ char before the separator
+fopen_folder_scan:
+    cmp     r8, r5
+    blo     fopen_folder_start
+    ldrb    r11, [r8]
+    cmp     r11, #0x5C
+    beq     fopen_folder_start
+    sub     r8, r8, #1
+    b       fopen_folder_scan
+fopen_folder_start:
+    add     r8, r8, #1              @ first char of the folder component
+    ldrb    r11, [r8]
+    sub     r11, r11, #0x30
+    cmp     r11, #9
+    bhi     fopen_folder_store
+    ldrb    r2, [r8, #1]
+    sub     r2, r2, #0x30
+    cmp     r2, #9
+    bhi     fopen_folder_store
+    ldrb    r3, [r8, #2]
+    sub     r3, r3, #0x30
+    cmp     r3, #9
+    bhi     fopen_folder_store
+    add     r11, r11, r11, lsl #2   @ d0*5
+    add     r11, r11, r11, lsl #2   @ d0*25
+    lsl     r11, r11, #2            @ d0*100
+    add     r2, r2, r2, lsl #2      @ d1*5
+    lsl     r2, r2, #1              @ d1*10
+    add     r0, r11, r2
+    add     r0, r0, r3
+fopen_folder_store:
+    sub     r3, r12, #1
+    and     r3, r3, #3
+    add     r2, r7, #S_FOLDER
+    add     r2, r2, r3, lsl #1
+    strh    r0, [r2]
+
+    @ numeric fallback ring for the playback merge (0000 -> 0 is a live name)
     sub     r3, r12, #1
     and     r3, r3, #7
-    str     r10, [r7, r3, lsl #2]
+    add     r2, r7, #S_RING
+    str     r10, [r2, r3, lsl #2]
 fopen_done:
     pop     {r6-r11}
 fopen_resume:
     LDA     r12, 0xC0365FC0
     bx      r12
 
-.balign 4
-mpath:
-    .asciz "\\DCIM\\110SIGMA\\FP000000.JPG"
-.balign 4
-pn_place:
-    .word   100000, 10000, 1000, 100, 10, 1
-/* The task's own path buffer (never mpath: the playback body owns that one). */
-.balign 4
-task_path:
-    .space  28
 .balign 4
 task_texts:
 txt_badreq:    .asciz "Bad request"

@@ -3,8 +3,8 @@
 
     python3 build.py [--fp-sup /path/to/fpSup] [--out FILE] [--no-embed]
 
-Writes `out/MultiExposure_v0.9.0.BIN` by default; the end user needs that one
-file.  `--no-embed` writes `out/MultiExposure_v0.9.0_split.BIN`, the old split
+Writes `out/MultiExposure_v0.9.1.BIN` by default; the end user needs that one
+file.  `--no-embed` writes `out/MultiExposure_v0.9.1_split.BIN`, the old split
 layout whose UI pack is still read from \\fpSup\\UI\\... .
 
 One file: the C UI/config body is the FSB4 entry (Thumb); the resident ARM hook
@@ -95,9 +95,9 @@ def main():
         HERE
         / "out"
         / (
-            "MultiExposure_v0.9.0_split.BIN"
+            "MultiExposure_v0.9.1_split.BIN"
             if a.no_embed
-            else "MultiExposure_v0.9.0.BIN"
+            else "MultiExposure_v0.9.1.BIN"
         )
     )
 
@@ -210,7 +210,7 @@ def main():
         )
         return
 
-    pack_path = HERE / "out" / "MultiExposure_v0.9.0_UI.BIN"
+    pack_path = HERE / "out" / "MultiExposure_v0.9.1_UI.BIN"
     pack = load_pack(pack_path)
 
     # Pass 1: no generated header, so the compiled pack offset/size are zero.
